@@ -28,8 +28,8 @@ import iMirrorCore
 // WebDriverAgentRunner, so xctestConfig keeps the default name — but go-ios still
 // requires it explicitly whenever bundleid/testrunnerbundleid are set.
 enum WDAIdentity {
-    static let runnerBundleId = "com.local.imirror.WebDriverAgentRunner.xctrunner"
-    static let testRunnerBundleId = "com.local.imirror.WebDriverAgentRunner.xctrunner"
+    static let runnerBundleId = "com.local.imirror.u5C2F4A794.WebDriverAgentRunner.xctrunner"
+    static let testRunnerBundleId = "com.local.imirror.u5C2F4A794.WebDriverAgentRunner.xctrunner"
     static let xctestConfig = "WebDriverAgentRunner.xctest"
 }
 

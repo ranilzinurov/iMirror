@@ -12,9 +12,13 @@ let package = Package(
             path: "Sources/iMirrorCore",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "SurfaceBridge",
+            linkerSettings: [.linkedLibrary("bsm"), .linkedFramework("IOSurface"), .linkedFramework("CoreVideo")]
+        ),
         .executableTarget(
             name: "iMirror",
-            dependencies: ["iMirrorCore"],
+            dependencies: ["iMirrorCore", "SurfaceBridge"],
             path: "Sources/iMirror",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),

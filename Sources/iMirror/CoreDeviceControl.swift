@@ -28,7 +28,7 @@ final class CoreDeviceControl {
         return false
     }
 
-    private static var installDir: URL { MCPPaths.appSupport.appendingPathComponent("ipb", isDirectory: true) }
+    private static var installDir: URL { MCPPaths.appSupport.appendingPathComponent("ipb-surface1", isDirectory: true) }
 
     static var executable: String? {
         let candidates: [String?] = [
@@ -59,7 +59,10 @@ final class CoreDeviceControl {
     }
 
     /// Invalidates queued input and discovery results after leaving the mode or losing video.
+    let pointer = WiredPointer()
+
     func reset() {
+        pointer.stop()
         lock.withLock { generation += 1 }
         queue.async { [self] in
             lastProbe = nil
@@ -69,19 +72,30 @@ final class CoreDeviceControl {
         }
     }
 
-    func probe(completion: @escaping (State) -> Void) {
+    func probe(frameSize: CGSize?, nativeFrame: Bool, completion: @escaping (State, Int?, CGSize?) -> Void) {
         guard !probing else { return }
         probing = true
         let ticket = lock.withLock { generation }
         queue.async { [self] in
             let state = discover()
+            var target: (service: String, quarter: Int, nativeSize: CGSize)?
+            if case .ready(let id) = state, let frameSize, let executable = Self.executable {
+                target = touchscreen(for: id, frameSize: frameSize, executable: executable, nativeFrame: nativeFrame)
+            }
+            let resolved = target
             if case .unavailable = state {
                 lastProbe = nil
                 stopLease()
             }
             DispatchQueue.main.async { [self] in
                 probing = false
-                if isCurrent(ticket) { completion(state) }
+                guard isCurrent(ticket) else { return }
+                if case .ready(let id) = state, let resolved, let path = Self.executable {
+                    pointer.configure(path: path, id: id, service: resolved.service, quarter: resolved.quarter)
+                } else {
+                    pointer.stop()
+                }
+                completion(state, resolved?.quarter, resolved?.nativeSize)
             }
         }
     }
@@ -188,11 +202,11 @@ final class CoreDeviceControl {
         }
     }
 
-    private func touchscreen(for id: String, frameSize: CGSize, executable: String) -> (service: String, quarter: Int)? {
+    private func touchscreen(for id: String, frameSize: CGSize, executable: String, nativeFrame: Bool = false) -> (service: String, quarter: Int, nativeSize: CGSize)? {
         let result = BoundedProcessRunner.run("/usr/bin/xcrun",
             ["devicectl", "device", "info", "displays", "--device", id, "--json-output", "/dev/stdout", "--quiet"],
             timeout: 3, captureStandardError: false)
-        guard result.code == 0, let display = Self.activeTouchDisplay(result.out, frameSize: frameSize) else { return nil }
+        guard result.code == 0, let display = Self.activeTouchDisplay(result.out, frameSize: frameSize, nativeFrame: nativeFrame) else { return nil }
         if touchscreenDevice != id || touchscreenServices[display.uniqueID] == nil {
             let result = BoundedProcessRunner.run(executable, ["-s", id, "services"], timeout: 5)
             guard result.code == 0 else { return nil }
@@ -200,26 +214,32 @@ final class CoreDeviceControl {
             touchscreenServices = Self.touchscreenDescriptors(result.out)
         }
         guard let service = touchscreenServices[display.uniqueID] else { return nil }
-        return (service, display.quarter)
+        return (service, display.quarter, display.nativeSize)
     }
 
-    static func activeTouchDisplay(_ json: String, frameSize: CGSize) -> (uniqueID: String, quarter: Int)? {
+    static func activeTouchDisplay(_ json: String, frameSize: CGSize, nativeFrame: Bool = false) -> (uniqueID: String, quarter: Int, nativeSize: CGSize)? {
         guard let root = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
               let result = root["result"] as? [String: Any],
               let displays = result["displays"] as? [[String: Any]] else { return nil }
-        let active = displays.filter {
-            ($0["active"] as? Bool) == true && ($0["type"] as? [String: Any])?["integrated"] != nil
+        let integrated = displays.filter { ($0["type"] as? [String: Any])?["integrated"] != nil }
+        // Single-panel iPhones can omit both active and uniqueId. Their HID
+        // descriptor is literally "CoreDevice touchscreen(nil)".
+        let active = integrated.filter {
+            if let active = $0["active"] as? Bool { return active }
+            return integrated.count == 1 && $0["primary"] as? Bool == true &&
+                $0["backlightState"] as? String == "activeOn"
         }
         guard active.count == 1, let display = active.first,
-              let uniqueID = display["uniqueId"] as? String, !uniqueID.isEmpty,
               let orientation = display["currentOrientation"] as? String,
               let native = display["nativeSize"] as? [Double], native.count == 2,
               display["nativeOrientation"] as? String == "rot0",
               let quarter = ["rot0", "rot90", "rot180", "rot270"].firstIndex(of: orientation) else { return nil }
-        let size = quarter.isMultiple(of: 2) ? CGSize(width: native[0], height: native[1])
+        let size = nativeFrame || quarter.isMultiple(of: 2) ? CGSize(width: native[0], height: native[1])
                                             : CGSize(width: native[1], height: native[0])
         guard displayShapesMatch(frame: frameSize, logical: size) else { return nil }
-        return (uniqueID, quarter)
+        let uniqueID = display["uniqueId"] as? String ?? "nil"
+        guard !uniqueID.isEmpty, uniqueID != "nil" || integrated.count == 1 else { return nil }
+        return (uniqueID, quarter, CGSize(width: native[0], height: native[1]))
     }
 
     static func touchscreenDescriptors(_ output: String) -> [String: String] {

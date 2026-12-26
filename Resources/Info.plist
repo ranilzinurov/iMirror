@@ -20,10 +20,12 @@
 	<string>20261214</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Для управления мышью и ввода текста на iPhone через Bluetooth.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>iMirror uses camera permission to receive your connected iPhone's USB screen video.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

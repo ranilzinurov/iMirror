@@ -35,7 +35,31 @@ var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMoti
 final class PreviewView: NSView {
     /// Displays decoded WDA-MJPEG frames (plain CGImages).
     private let imageLayer = CALayer()
-    private let captureLayer = AVCaptureVideoPreviewLayer()
+    private(set) var metalPreview: MetalPreview?
+
+    private func removeMetal() {
+        metalPreview?.stop()
+        metalPreview?.layer.removeFromSuperlayer()
+        metalPreview = nil
+    }
+
+    private func fitMetal() {
+        guard let metalPreview, let size = lastFrameSize else { return }
+        metalPreview.layer.frame = AVMakeRect(aspectRatio: size, insideRect: imageLayer.bounds)
+        metalPreview.layer.drawableSize = size
+    }
+    // Composited after video, before interaction feedback. Does not affect captured frames.
+    private let shade = CALayer()
+    static let lightKey = "imirror.previewLightPercent"
+    private(set) var lightPercent = 100
+    func setLight(_ percent: Int) {
+        lightPercent = min(100, max(40, percent))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shade.opacity = Float(100 - lightPercent) / 100
+        CATransaction.commit()
+    }
+    private(set) var isShowingCapture = false
     /// Decoded Android frames (shown only while an Android phone is the target).
     private let androidLayer = AVSampleBufferDisplayLayer()
 
@@ -59,6 +83,152 @@ final class PreviewView: NSView {
 
     private var downPoint: CGPoint?
     private var dragSamples: [(p: CGPoint, t: TimeInterval)] = []
+    var mouseClient: (() -> LivePointer?)?
+    var mousePosition: ((CGPoint) -> [UInt8]?)?
+    private weak var activeMouse: LivePointer?
+    private weak var horizontalMouse: LivePointer?
+    private var horizontalEnd: DispatchWorkItem?
+    private var horizontalPoint = CGPoint.zero
+    private var horizontalDelta: CGFloat = 0
+    private var verticalDelta: CGFloat = 0
+    private var verticalWheel = false
+    private var wiredWheel = WiredWheel()
+    private var wheelMotion = WheelMotion()
+    private var wheelTimer: Timer?
+    var horizontalGain: (() -> CGFloat)?
+
+    private func endHorizontal() {
+        wheelTimer?.invalidate()
+        wheelTimer = nil
+        wheelMotion = WheelMotion()
+        horizontalEnd?.cancel()
+        horizontalEnd = nil
+        horizontalMouse?.finish()
+        horizontalMouse = nil
+        horizontalDelta = 0
+        verticalDelta = 0
+        verticalWheel = false
+        wiredWheel = WiredWheel()
+    }
+
+    private func scheduleLift(after delay: TimeInterval) {
+        horizontalEnd?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.endHorizontal() }
+        horizontalEnd = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func smoothWheel(_ distance: CGFloat) {
+        guard distance != 0 else { return }
+        horizontalEnd?.cancel()
+        horizontalEnd = nil
+        wheelMotion.add(distance)
+        guard wheelTimer == nil else { return }
+        let timer = Timer(timeInterval: WheelMotion.interval, repeats: true) { [weak self] timer in
+            guard let self, self.wheelTimer === timer else { timer.invalidate(); return }
+            self.advanceWheel()
+        }
+        wheelTimer = timer
+        timer.fireDate = Date(timeIntervalSinceNow: WheelMotion.interval)
+        RunLoop.main.add(timer, forMode: .common)
+        advanceWheel()
+    }
+
+    private func advanceWheel() {
+        guard let mouse = horizontalMouse, mouse.connected, mouseClient?() === mouse else {
+            endHorizontal()
+            return
+        }
+        guard let step = wheelMotion.next() else {
+            wheelTimer?.invalidate()
+            wheelTimer = nil
+            // Lift after a brief rest so iOS does not add a second fling.
+            scheduleLift(after: 0.075)
+            return
+        }
+        var dest = horizontalPoint
+        dest.y = min(bounds.maxY - 2, max(2, dest.y + step))
+        guard let position = mousePosition?(dest) else { endHorizontal(); return }
+        mouse.move(position)
+        horizontalPoint = dest
+    }
+
+    // A horizontal trackpad gesture is one held pointer, not a series of clicks.
+    private func horizontal(_ event: NSEvent, at point: CGPoint, dx: CGFloat, dy: CGFloat) -> Bool {
+        if event.phase.contains(.began) { endHorizontal() }
+        if event.phase.contains(.ended) {
+            let handled = horizontalMouse != nil || verticalDelta != 0 || horizontalDelta != 0 || verticalWheel
+            endHorizontal()
+            return handled
+        }
+        guard let mouse = mouseClient?(), mouse.connected else { return false }
+        if mouse is WiredPointer {
+            let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 30
+            horizontalDelta += dx * scale
+            verticalDelta += dy * scale
+            if horizontalMouse == nil {
+                guard max(abs(horizontalDelta), abs(verticalDelta)) >= 3 else { return true }
+                guard let origin = mousePosition?(point), mouse.begin(origin) else { return false }
+                horizontalMouse = mouse
+                horizontalPoint = point
+                verticalWheel = abs(verticalDelta) > abs(horizontalDelta)
+            }
+            let gain = horizontalGain?() ?? 2
+            if verticalWheel && event.phase.isEmpty {
+                let step = wiredWheel.step(verticalDelta * gain, height: bounds.height,
+                                           now: ProcessInfo.processInfo.systemUptime)
+                verticalDelta = 0
+                smoothWheel(step)
+                return true
+            }
+            var dest = horizontalPoint
+            if verticalWheel { dest.y += verticalDelta * gain }
+            else { dest.x += horizontalDelta * gain }
+            dest.x = min(bounds.maxX - 2, max(2, dest.x))
+            dest.y = min(bounds.maxY - 2, max(2, dest.y))
+            if let position = mousePosition?(dest) { mouse.move(position) }
+            scheduleLift(after: event.phase.isEmpty ? 0.065 : 0.25)
+            return true
+        }
+        if horizontalMouse == nil {
+            guard !verticalWheel, abs(dx) > abs(dy) else {
+                if !event.phase.isEmpty && abs(dy) > abs(dx) { verticalWheel = true }
+                horizontalDelta = 0
+                return false
+            }
+            horizontalDelta += dx * (event.hasPreciseScrollingDeltas ? 1 : 30)
+            guard abs(horizontalDelta) >= 5 else { return true }
+            guard let origin = mousePosition?(point), mouse.begin(origin) else { return false }
+            horizontalMouse = mouse
+            horizontalPoint = point
+            resetScroll()
+        } else {
+            horizontalDelta += dx * (event.hasPreciseScrollingDeltas ? 1 : 30)
+        }
+        let x = min(bounds.maxX - 2, max(2, horizontalPoint.x + horizontalDelta * (horizontalGain?() ?? 2)))
+        if let position = mousePosition?(CGPoint(x: x, y: horizontalPoint.y)) { mouse.move(position) }
+        if event.phase.isEmpty {
+            horizontalEnd?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.endHorizontal() }
+            horizontalEnd = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+        }
+        return true
+    }
+
+    func cancelPointer() {
+        endHorizontal()
+        activeMouse?.cancelMouse()
+        activeMouse = nil
+        mouseClient?()?.cancelMouse()
+        downPoint = nil
+        dragSamples = []
+    }
+
+    var bluetoothScroll: ((CGPoint, CGFloat, Bool, Bool) -> Bool)?
+    var liveScrollClient: (() -> WDAClient?)?
+    var minimumScroll: (() -> CGFloat)?
+    private var scrollBuffer = ScrollBuffer()
     private var wheelAccum = CGVector(dx: 0, dy: 0)
     private let kFlickWindowSec: TimeInterval = 0.08    // trailing window for flick velocity
 
@@ -70,14 +240,15 @@ final class PreviewView: NSView {
         imageLayer.backgroundColor = NSColor.black.cgColor
         imageLayer.frame = bounds
         layer?.addSublayer(imageLayer)
-        captureLayer.videoGravity = .resizeAspect
-        captureLayer.frame = bounds
-        captureLayer.isHidden = true
-        layer?.addSublayer(captureLayer)
         androidLayer.videoGravity = .resizeAspect
         androidLayer.frame = bounds
         androidLayer.isHidden = true
         layer?.addSublayer(androidLayer)
+
+        shade.backgroundColor = NSColor.black.cgColor
+        shade.frame = bounds
+        layer?.addSublayer(shade)
+        setLight(UserDefaults.standard.object(forKey: Self.lightKey) as? Int ?? 100)
 
         controlRing.fillColor = nil
         controlRing.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
@@ -92,8 +263,9 @@ final class PreviewView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = bounds
-        captureLayer.frame = bounds
+        fitMetal()
         androidLayer.frame = bounds
+        shade.frame = bounds
         controlRing.frame = bounds
         controlRing.path = CGPath(rect: bounds.insetBy(dx: 1, dy: 1), transform: nil)
         CATransaction.commit()
@@ -103,35 +275,62 @@ final class PreviewView: NSView {
     /// client delivers frames on its own queue, so callers must hop to main
     /// before calling this.
     func setFrame(_ image: CGImage) {
-        captureLayer.isHidden = true
+        removeMetal()
+        isShowingCapture = false
         imageLayer.isHidden = false
         imageLayer.contents = image
         lastFrameSize = CGSize(width: image.width, height: image.height)
     }
 
-    func setCaptureSession(_ session: AVCaptureSession?) { captureLayer.session = session }
-
-    var isShowingCapture: Bool { !captureLayer.isHidden }
-
-    var captureVideoRect: CGRect? {
-        guard !captureLayer.isHidden else { return nil }
-        return captureLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+    func showMetalFrame(_ pixel: CVPixelBuffer, quarter: Int = 0, nativeSize: CGSize? = nil, fallback: @escaping () -> Void) {
+        let raw = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
+        let visible = MetalPreview.visibleSize(raw, nativeSize: nativeSize)
+        let size = MetalPreview.displaySize(visible, quarter: quarter)
+        if metalPreview?.size != raw || metalPreview?.quarter != quarter || lastFrameSize != size {
+            guard let renderer = MetalPreview(size: raw, quarter: quarter, nativeSize: nativeSize) else { fallback(); return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            removeMetal()
+            prepareCapture(size)
+            imageLayer.contents = nil
+            imageLayer.isHidden = false
+            imageLayer.addSublayer(renderer.layer)
+            metalPreview = renderer
+            fitMetal()
+            renderer.failed = { [weak self, weak renderer] in
+                guard let self, self.metalPreview === renderer else { return }
+                fallback()
+            }
+            CATransaction.commit()
+            mirrorLog.notice("USB preview: Metal \(Int(raw.width), privacy: .public)x\(Int(raw.height), privacy: .public) -> \(Int(size.width), privacy: .public)x\(Int(size.height), privacy: .public)")
+        }
+        metalPreview?.submit(pixel)
     }
 
-    func showCaptureFrame(size: CGSize) {
-        captureLayer.isHidden = false
-        imageLayer.isHidden = true
-        imageLayer.contents = nil
+    private func prepareCapture(_ size: CGSize) {
         if lastFrameSize != size {
-            downPoint = nil
-            dragSamples = []
+            cancelPointer()
             resetScroll()
         }
+        isShowingCapture = true
         lastFrameSize = size
     }
 
+    func showCaptureFrame(_ frame: CGImage) {
+        removeMetal()
+        prepareCapture(CGSize(width: frame.width, height: frame.height))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.isHidden = false
+        imageLayer.contents = frame
+        CATransaction.commit()
+    }
+
     func clearFrame() {
-        captureLayer.isHidden = true
+        cancelPointer()
+        resetScroll()
+        removeMetal()
+        isShowingCapture = false
         imageLayer.contents = nil
         lastFrameSize = nil
     }
@@ -140,12 +339,13 @@ final class PreviewView: NSView {
 
     /// Shows the Android layer at `size` (video pixels) and makes it the frame size for input mapping.
     func showAndroid(size: CGSize) {
-        captureLayer.isHidden = true
+        removeMetal()
+        isShowingCapture = false
         imageLayer.contents = nil
+        shade.isHidden = true
         androidLayer.isHidden = false
         if lastFrameSize != size {
-            downPoint = nil
-            dragSamples = []
+            cancelPointer()
             resetScroll()
         }
         lastFrameSize = size
@@ -164,6 +364,7 @@ final class PreviewView: NSView {
 
     func hideAndroid() {
         androidLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        shade.isHidden = false
         guard !androidLayer.isHidden else { return }
         androidLayer.isHidden = true
         lastFrameSize = nil
@@ -232,20 +433,42 @@ final class PreviewView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        endHorizontal()
+        resetScroll()
+        if let mouse = mouseClient?(), let position = mousePosition?(p), mouse.begin(position) {
+            activeMouse = mouse
+            downPoint = nil
+            flashTap(at: p)
+            return
+        }
         downPoint = p
         dragSamples = [(p, event.timestamp)]
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        if onSecondaryClick?(convert(event.locationInWindow, from: nil)) != true { super.rightMouseDown(with: event) }
+        let point = convert(event.locationInWindow, from: nil)
+        if onSecondaryClick?(point) == true { return }
+        super.rightMouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        dragSamples.append((convert(event.locationInWindow, from: nil), event.timestamp))
+        let p = convert(event.locationInWindow, from: nil)
+        if let mouse = activeMouse {
+            if let position = mousePosition?(p) { mouse.move(position) }
+            return
+        }
+        guard downPoint != nil else { return }
+        dragSamples.append((p, event.timestamp))
     }
 
     override func mouseUp(with event: NSEvent) {
         let up = convert(event.locationInWindow, from: nil)
+        if let mouse = activeMouse {
+            if let position = mousePosition?(up) { mouse.move(position) }
+            mouse.finish()
+            activeMouse = nil
+            return
+        }
         guard let down = downPoint else { return }
         downPoint = nil
         dragSamples.append((up, event.timestamp))           // release point in the window + path
@@ -287,21 +510,29 @@ final class PreviewView: NSView {
         return dragSamples[start...].map { $0.p }
     }
 
-    /// Two-finger trackpad scroll. Accumulate the finger distance and emit one quick
-    /// swipe when the user lifts (phase .ended); the Mac's own inertial frames are
-    /// ignored (the phone can't reproduce momentum, so a coasting tail would just be
-    /// extra 1:1 swipes). A legacy mouse wheel (no precise deltas, no phase) instead
-    /// emits an immediate nudge per tick. Direction is normalised via
-    /// isDirectionInvertedFromDevice (the authoritative Natural-Scroll flag): dy > 0
-    /// means the finger moved up, dx > 0 means it moved right.
+    /// WDA scrolls during contact. Other backends keep their release-based gestures.
     override func scrollWheel(with event: NSEvent) {
+        if activeMouse != nil { return }
         if event.momentumPhase != [] { return }                       // iOS supplies the tail
-        if event.phase.contains(.cancelled) { wheelAccum = .zero; return }
-        if event.phase.contains(.began) { wheelAccum = .zero }        // drop any stale partial gesture
+        if event.phase.contains(.cancelled) { endHorizontal(); resetScroll(); return }
+        if event.phase.contains(.began) { resetScroll() }        // drop any stale partial gesture
         let at = convert(event.locationInWindow, from: nil)
-        let inv = event.isDirectionInvertedFromDevice
-        let dx = inv ? event.scrollingDeltaX : -event.scrollingDeltaX
-        let dy = inv ? event.scrollingDeltaY : -event.scrollingDeltaY
+        let motion = ScrollBuffer.localDelta(x: event.scrollingDeltaX, y: event.scrollingDeltaY,
+                                             invertedBySystem: event.isDirectionInvertedFromDevice)
+        let dx = motion.dx, dy = motion.dy
+        if horizontal(event, at: at, dx: dx, dy: dy) { return }
+        if (verticalWheel || abs(dy) > abs(dx)), bluetoothScroll?(at, dy, event.hasPreciseScrollingDeltas,
+                                                event.phase.contains(.began)) == true {
+            resetScroll()
+            return
+        }
+        if let client = liveScrollClient?() {
+            let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 30
+            scrollBuffer.add(CGVector(dx: dx * scale, dy: dy * scale), at: at,
+                             now: ProcessInfo.processInfo.systemUptime)
+            flushScroll(client)
+            return
+        }
         if !event.hasPreciseScrollingDeltas {
             // Legacy wheel: discrete ticks, no phase. Emit an immediate nudge.
             let nudge = CGVector(dx: dx * 30, dy: dy * 30)
@@ -324,9 +555,29 @@ final class PreviewView: NSView {
 
     /// Clear any buffered trackpad delta — call when control is disarmed so a stale
     /// partial gesture can't fire a phantom swipe on re-enable.
-    func resetScroll() { wheelAccum = .zero }
+    private func flushScroll(_ client: WDAClient) {
+        if let (point, delta) = scrollBuffer.take(now: ProcessInfo.processInfo.systemUptime,
+                                                  busy: client.isGestureInFlight, minimum: minimumScroll?() ?? 4) {
+            onScroll?(point, delta)
+        } else if client.isGestureInFlight {
+            client.onGestureFinished = { [weak self, weak client] success in
+                guard let self, let client, self.liveScrollClient?() === client else { return }
+                if success { self.flushScroll(client) } else { self.resetScroll() }
+            }
+        }
+    }
+
+    func resetScroll() {
+        wheelAccum = .zero
+        scrollBuffer = ScrollBuffer()
+    }
+
+    var physicalKey: ((BluetoothKeys.Stroke) -> Bool)?
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.control, .command, .option]).isEmpty,
+           let key = BluetoothKeys.physical(event.keyCode, shifted: event.modifierFlags.contains(.shift)),
+           physicalKey?(key) == true { return }
         // Map special keys to the characters XCUITest's typeText understands.
         switch event.keyCode {
         case 51:        onType?("\u{8}")   // delete / backspace
@@ -339,11 +590,7 @@ final class PreviewView: NSView {
     }
 }
 
-// MARK: - Click-through glass strip (status HUD that doesn't block the preview)
-
-final class PassthroughEffectView: NSVisualEffectView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
+// MARK: - Status strip below the preview
 
 /// Multi-line label that wraps at its current width. Auto Layout needs the wrap
 /// width up front to compute the height, so keep it in sync on every resize.
@@ -364,6 +611,7 @@ private extension NSToolbarItem.Identifier {
     static let health     = NSToolbarItem.Identifier("health")
     static let control    = NSToolbarItem.Identifier("control")
     static let settings   = NSToolbarItem.Identifier("settings")
+    static let appSwitcher = NSToolbarItem.Identifier("appSwitcher")
     static let home       = NSToolbarItem.Identifier("home")
     static let target     = NSToolbarItem.Identifier("target")
     static let back       = NSToolbarItem.Identifier("back")
@@ -371,9 +619,9 @@ private extension NSToolbarItem.Identifier {
 
 // MARK: - App delegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NSToolbarItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSToolbarItemValidation {
     private var window: NSWindow!
-    private let screenshotThumbnail = ScreenshotThumbnail()
+    private let statusHUD = NSVisualEffectView()
     private var previewView: PreviewView!
     private var emptyStateView: NSView!
     private let emptyStateTitle = NSTextField(wrappingLabelWithString: "No iPhone connected")
@@ -382,12 +630,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
 
     // Toolbar controls
     private let controlSwitch = NSSwitch()
-    private enum ControlMode: String { case wired, wda }
-    private var controlMode = ControlMode(rawValue: UserDefaults.standard.string(forKey: "imirror.controlMode") ?? "") ?? .wired
+    private typealias ControlMode = IPhoneControlMode
+    private var controlMode = ControlMode(preference: UserDefaults.standard.string(forKey: "imirror.controlMode"))
     private let modeCards = ControlModeCards(width: 382)
     private let previewStatusLabel = NSTextField(labelWithString: "")
     private let modeRequirementsLabel = NSTextField(wrappingLabelWithString: "")
     private let wiredSetupButton = NSButton()
+    private let coreVideoButton = NSButton(checkboxWithTitle: "Видео через CoreDevice (эксперимент)", target: nil, action: nil)
+    private var useCoreVideo: Bool {
+        controlMode == .wired && UserDefaults.standard.bool(forKey: "imirror.coreVideo")
+    }
+
+    @objc private func toggleCoreVideo() {
+        UserDefaults.standard.set(coreVideoButton.state == .on, forKey: "imirror.coreVideo")
+        applyControlMode()
+    }
     private var settingUpWired = false
     private var wiredSetupError: String?
     private let wiredControl = CoreDeviceControl()
@@ -427,7 +684,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private enum Health { case down, connecting, connected }
     private let transport = Transport()
     private var wda: WDAClient?
-    private var controlEnabled = false
+    private var controlEnabled = false {
+        didSet {
+            if !controlEnabled && oldValue {
+                wiredControl.pointer.cancelMouse()
+                previewView.cancelPointer()
+                bluetoothMouse?.cancelMouse()
+            }
+        }
+    }
+    private var bluetoothMouse: HIDPeripheral?
+    private var parked = false
+    private var usbIdentity = ""
+    private let resumeControl = ControlResume(defaults: .standard)
+    private let bluetoothItem = NSMenuItem(title: "Мышь Bluetooth", action: #selector(toggleMouse), keyEquivalent: "")
+    private let keyboardItem = NSMenuItem(title: "Клавиатура Bluetooth", action: #selector(toggleBluetoothKeys), keyEquivalent: "")
+
+    @objc private func cycleKeyboard() {
+        guard controlEnabled, controlMode != .wired, !targets.isAndroidActive else { return }
+        bluetoothMouse?.typeKey(BluetoothKeys.nextLanguage)
+    }
+
+    @objc private func toggleBluetoothKeys() {
+        keyboardItem.state = keyboardItem.state == .on ? .off : .on
+    }
+
+    private let bluetoothStatus = NSMenuItem(title: "Bluetooth выключен в iMirror", action: nil, keyEquivalent: "")
+
+    @objc private func toggleMouse() {
+        previewView.resetScroll()
+        if let mouse = bluetoothMouse {
+            previewView.cancelPointer()
+            mouse.stop()
+            bluetoothMouse = nil
+            bluetoothItem.state = .off
+            bluetoothStatus.title = "Bluetooth выключен в iMirror"
+        } else {
+            let mouse = HIDPeripheral()
+            bluetoothMouse = mouse
+            bluetoothItem.state = .on
+            bluetoothStatus.title = mouse.state
+            mouse.changed = { [weak self] status in
+                self?.bluetoothStatus.title = status
+                self?.refreshBluetooth()
+                self?.previewView.resetScroll()
+            }
+            mouse.start()
+        }
+        refreshBluetooth()
+    }
     private var automationEnabled = false
     private let automationCallbacks = MainQueueCallbackScope()
     private let videoCallbacks = MainQueueCallbackScope()
@@ -589,9 +894,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         startEmbedServer()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !parked }
+
+    func windowWillResize(_ sender: NSWindow, to proposed: NSSize) -> NSSize {
+        guard sender.inLiveResize, !sender.styleMask.contains(.fullScreen),
+              let video = previewView?.lastFrameSize else { return proposed }
+        let content = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: proposed))
+        let size = resizedMirrorContent(current: sender.contentRect(forFrameRect: sender.frame).size,
+                                        proposed: content.size, video: video)
+        return sender.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window, controlMode == .bluetooth, !embedMode,
+              !targets.isAndroidActive, !iPhoneSuspended else { return true }
+        parked = true
+        disarmControl()
+        videoCallbacks.invalidate()
+        usbCapture?.stop()
+        usbCapture = nil
+        usbIdentity = ""
+        mirroring = false
+        previewView.clearFrame()
+        embedFrames.clear()
+        screenshotItem?.isEnabled = false
+        if bluetoothMouse?.connected == false { toggleMouse() }
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard parked else { return true }
+        showMirror()
+        return false
+    }
+
+    @objc private func showMirror() {
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(previewView)
+        guard parked else { return }
+        parked = false
+        guard !targets.isAndroidActive, !iPhoneSuspended else { return }
+        emptyStateTitle.stringValue = "Подключение iPhone"
+        emptyStateHint.stringValue = "Подключи кабель и разблокируй iPhone"
+        setEmptyState(hidden: false)
+        setStatus("Ожидание видео по USB")
+        startVideo()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        previewView?.cancelPointer()
+        bluetoothMouse?.cancelMouse()
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
+        bluetoothMouse?.stop()
         stopEmbedServer()
         automationEnabled = false
         wiredControl.reset()
@@ -639,16 +995,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         mainMenu.addItem(ctrlItem)
         let ctrlMenu = NSMenu(title: "Controls")
         ctrlItem.submenu = ctrlMenu
-        let shot = ctrlMenu.addItem(withTitle: "Screenshot", action: #selector(takeScreenshot), keyEquivalent: "s")
+        let shot = ctrlMenu.addItem(withTitle: "Скопировать снимок экрана", action: #selector(takeScreenshot), keyEquivalent: "s")
         shot.target = self
         let home = ctrlMenu.addItem(withTitle: "Home", action: #selector(pressHome), keyEquivalent: "h")
         home.keyEquivalentModifierMask = [.command, .shift]
         home.target = self
+        ctrlMenu.addItem(.separator())
+        bluetoothItem.target = self
+        ctrlMenu.addItem(bluetoothItem)
+        keyboardItem.target = self
+        keyboardItem.state = .on
+        ctrlMenu.addItem(keyboardItem)
+        let language = ctrlMenu.addItem(withTitle: "Сменить раскладку iPhone", action: #selector(cycleKeyboard), keyEquivalent: "l")
+        language.keyEquivalentModifierMask = [.command, .shift]
+        language.target = self
+        ctrlMenu.addItem(bluetoothStatus)
 
         let winItem = NSMenuItem()
         mainMenu.addItem(winItem)
         let winMenu = NSMenu(title: "Window")
         winItem.submenu = winMenu
+        if !embedMode {
+            winMenu.addItem(withTitle: "Показать iMirror", action: #selector(showMirror), keyEquivalent: "1").target = self
+            winMenu.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        }
         winMenu.addItem(withTitle: "Minimize",
                         action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         winMenu.addItem(withTitle: "Zoom",
@@ -660,20 +1030,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
 
     private func buildWindow() {
         window = makeMainWindow()
+        window.delegate = self
         window.title = "iMirror"
         window.titleVisibility = .hidden   // free the unified toolbar for the controls
         window.center()
         window.setFrameAutosaveName("iMirrorMain")
         // Stop the window shrinking into a degenerate size that clips the toolbar;
         // the content aspect ratio is locked to the phone once its size is known.
-        window.contentMinSize = NSSize(width: 260, height: 200)
+        window.contentMinSize = NSSize(width: 260, height: 200 + statusStripHeight)
 
-        // Container: preview fills it; a click-through glass HUD shows status at
-        // the bottom so the toolbar stays clean.
+        // The footer has its own hit area outside the video.
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 430, height: 880))
 
         previewView = PreviewView(frame: container.bounds)
-        previewView.autoresizingMask = [.width, .height]
+        previewView.translatesAutoresizingMaskIntoConstraints = false
         wireInput()
         container.addSubview(previewView)
 
@@ -682,12 +1052,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         container.addSubview(emptyStateView)
         NSLayoutConstraint.activate([
             emptyStateView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            emptyStateView.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: -24),
+            emptyStateView.centerYAnchor.constraint(equalTo: previewView.centerYAnchor),
             emptyStateView.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 24),
             emptyStateView.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24),
         ])
 
-        let hud = PassthroughEffectView()
+        let hud = statusHUD
         hud.material = .hudWindow
         hud.blendingMode = .withinWindow
         hud.state = .active
@@ -697,23 +1067,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         statusLabel = WrappingLabel(wrappingLabelWithString: "Looking for iPhone…")
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.font = .systemFont(ofSize: 11)
-        statusLabel.maximumNumberOfLines = 0
+        statusLabel.maximumNumberOfLines = 2
+        statusLabel.cell?.truncatesLastVisibleLine = true
         statusLabel.wantsLayer = true   // for the text cross-fade in setStatus
-        // Long status lines wrap onto more lines (the HUD grows upward) instead
-        // of being cut off; low compression resistance keeps the text from
-        // widening the window.
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         hud.addSubview(statusLabel)
+        let dismiss = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Закрыть уведомление")!,
+                               target: self, action: #selector(dismissStatus))
+        dismiss.isBordered = false
+        dismiss.imagePosition = .imageOnly
+        dismiss.toolTip = "Закрыть уведомление"
+        dismiss.setAccessibilityLabel("Закрыть уведомление")
+        dismiss.contentTintColor = .secondaryLabelColor
+        dismiss.translatesAutoresizingMaskIntoConstraints = false
+        hud.addSubview(dismiss)
 
         NSLayoutConstraint.activate([
+            previewView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            previewView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            previewView.topAnchor.constraint(equalTo: container.topAnchor),
+            previewView.bottomAnchor.constraint(equalTo: hud.topAnchor),
+            hud.heightAnchor.constraint(equalToConstant: statusStripHeight),
             hud.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             hud.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             hud.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             statusLabel.leadingAnchor.constraint(equalTo: hud.leadingAnchor, constant: 10),
-            statusLabel.trailingAnchor.constraint(equalTo: hud.trailingAnchor, constant: -10),
-            statusLabel.topAnchor.constraint(equalTo: hud.topAnchor, constant: 5),
-            statusLabel.bottomAnchor.constraint(equalTo: hud.bottomAnchor, constant: -5),
+            statusLabel.trailingAnchor.constraint(equalTo: dismiss.leadingAnchor, constant: -4),
+            dismiss.trailingAnchor.constraint(equalTo: hud.trailingAnchor, constant: -4),
+            dismiss.centerYAnchor.constraint(equalTo: hud.centerYAnchor),
+            dismiss.widthAnchor.constraint(equalToConstant: 22),
+            dismiss.heightAnchor.constraint(equalToConstant: 22),
+            statusLabel.centerYAnchor.constraint(equalTo: hud.centerYAnchor),
+            statusLabel.heightAnchor.constraint(lessThanOrEqualToConstant: statusStripHeight - 4),
         ])
 
         window.contentView = container
@@ -849,11 +1235,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     // MARK: NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.screenshot, .flexibleSpace, .health, .control, .settings, .home]
+        [.screenshot, .flexibleSpace, .health, .control, .settings, .appSwitcher, .home]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.screenshot, .target, .health, .control, .settings, .back, .home, .flexibleSpace, .space]
+        [.screenshot, .target, .health, .control, .settings, .back, .appSwitcher, .home, .flexibleSpace, .space]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
@@ -864,6 +1250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             // branches now that there's no device-bind step to gate it on.
             screenshotItem = actionItem(.screenshot, "Screenshot", "camera.viewfinder",
                                         #selector(takeScreenshot), enabled: false)
+            screenshotItem.toolTip = "Скопировать снимок экрана в буфер обмена (⌘S)"
             return screenshotItem
 
         case .health:
@@ -895,6 +1282,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             item.menuFormRepresentation = smenu
             return item
 
+        case .appSwitcher:
+            let item = actionItem(.appSwitcher, "Переключатель приложений", "rectangle.on.rectangle",
+                                  #selector(pressAppSwitcher), enabled: switcherReady)
+            item.toolTip = "Переключатель приложений · USB или кнопка 2 в AssistiveTouch"
+            return item
+
         case .home:
             homeItem = actionItem(.home, "Home", "house",
                                   #selector(pressHome), enabled: false)
@@ -924,31 +1317,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             setStatus("No frame yet — wait for the mirror to start.")
             return
         }
-        let name = "iMirror_\(timestamp()).png"
-        let url = FileManager.default
-            .urls(for: .picturesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent(name)
         let capture = usbCapture
         let fallback = lastFrame
-        // PNG-encode + write off the main thread: a blocking file write (to a possibly
-        // iCloud-synced ~/Pictures) would otherwise hitch the UI on a click that should
-        // feel instant. Only the status update hops back to main.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            guard let cgImage = androidSource?.screenshot() ?? capture?.screenshot() ?? fallback else { return }
-            let rep = NSBitmapImageRep(cgImage: cgImage)
-            guard let png = rep.representation(using: .png, properties: [:]) else {
-                DispatchQueue.main.async { self.setStatus("Screenshot failed (could not encode PNG).") }
-                return
-            }
-            do {
-                try png.write(to: url)
-                DispatchQueue.main.async {
-                    self.setStatus("Saved \(url.lastPathComponent) → ~/Pictures")
-                    self.screenshotThumbnail.show(image: cgImage, fileURL: url, over: self.window)
-                }
-            } catch {
-                DispatchQueue.main.async { self.setStatus("Screenshot save failed: \(error.localizedDescription)") }
+            let frame = androidSource.map { $0.screenshot() } ?? (capture?.screenshot() ?? fallback)
+            let png = frame.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let png else { self.setStatus("Не удалось получить снимок экрана"); return }
+                let clipboard = NSPasteboard.general
+                clipboard.clearContents()
+                let copied = clipboard.setData(png, forType: .png)
+                self.statusHUD.isHidden = false
+                self.setStatus(copied ? "Снимок скопирован в буфер обмена" : "Не удалось скопировать снимок")
             }
         }
     }
@@ -956,6 +1337,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     // MARK: Preview input
 
     private func wireInput() {
+        // Keep small deltas until they clear sendScroll's 20-point device threshold,
+        // even with a large window or low scroll sensitivity.
+        previewView.minimumScroll = { [weak self] in
+            guard let self, let size = self.inputSize, size.width > 0, size.height > 0,
+                  let frame = self.previewView.lastFrameSize else { return 4 }
+            let rect = self.displayedImageRect(in: self.previewView.bounds, imageSize: frame)
+            return max(4, 21 * max(rect.width / size.width, rect.height / size.height) / self.scrollGain)
+        }
+        previewView.horizontalGain = { [weak self] in self?.scrollGain ?? 2 }
+        wiredControl.pointer.onInput = { [weak self] in self?.usbCapture?.expectFrameAfterInput() }
+        wiredControl.pointer.ready = { [weak self] in
+            guard let self, self.controlMode == .wired, case .ready = self.wiredState else { return }
+            self.setWiredState(self.wiredState)
+        }
+        wiredControl.pointer.failed = { [weak self] in
+            guard let self, self.controlMode == .wired else { return }
+            self.setWiredState(.unavailable("Канал USB прерван. Восстанавливаю подключение…"))
+        }
+        previewView.mouseClient = { [weak self] in
+            guard let self, self.controlEnabled, !self.targets.isAndroidActive else { return nil }
+            if self.controlMode == .wired { return self.wiredControl.pointer.connected ? self.wiredControl.pointer : nil }
+            return self.bluetoothMouse
+        }
+        previewView.mousePosition = { [weak self] at in
+            guard let self, let size = self.inputSize, size.width > 0, size.height > 0,
+                  let point = self.devicePoint(fromViewPoint: at) else { return nil }
+            return WheelTicks.position(point, size: size)
+        }
+        previewView.bluetoothScroll = { [weak self] at, dy, precise, began in
+            guard let self, self.controlEnabled, self.controlMode != .wired, !self.targets.isAndroidActive,
+                  let mouse = self.bluetoothMouse, let size = self.inputSize,
+                  let point = self.devicePoint(fromViewPoint: at) else { return false }
+            return mouse.scroll(point: point, size: size, dy: dy, precise: precise, began: began)
+        }
+        previewView.liveScrollClient = { [weak self] in
+            guard let self, self.controlEnabled, !self.targets.isAndroidActive,
+                  self.controlMode == .wda else { return nil }
+            return self.wda
+        }
         previewView.onTap = { [weak self] viewPoint in
             guard let self, self.controlEnabled else { return }
             if self.targets.isAndroidActive {
@@ -963,7 +1383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 self.android.tap(at: p)
             } else {
                 guard let p = self.devicePoint(fromViewPoint: viewPoint) else { return }
-                self.sendTap(at: p)
+                guard self.sendTap(at: p) else { return }
             }
             self.previewView.flashTap(at: viewPoint)   // local acknowledgment
         }
@@ -990,15 +1410,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             guard let self, self.controlEnabled,
                   let start = self.devicePoint(fromViewPoint: viewPoint) else { return }
             guard let frameSize = self.previewView.lastFrameSize else { return }
-            let videoRect = self.previewView.captureVideoRect
-                ?? self.displayedImageRect(in: self.previewView.bounds, imageSize: frameSize)
+            let videoRect = self.displayedImageRect(in: self.previewView.bounds, imageSize: frameSize)
             guard videoRect.width > 1, videoRect.height > 1 else { return }
             self.sendScroll(from: start, fraction: CGVector(dx: viewDelta.dx / videoRect.width,
-                                                            dy: viewDelta.dy / videoRect.height))
+                                                            dy: viewDelta.dy / videoRect.height), local: true)
+        }
+        previewView.physicalKey = { [weak self] key in
+            guard let self, self.controlEnabled, !self.targets.isAndroidActive else { return false }
+            if self.controlMode == .wired, self.wiredControl.pointer.connected {
+                self.wiredControl.pointer.key(key)
+                return true
+            }
+            guard self.controlMode != .wired, self.keyboardItem.state == .on else { return false }
+            return self.bluetoothMouse?.typeKey(key) == true
         }
         previewView.onType = { [weak self] text in
             guard let self, self.controlEnabled else { return }
-            if self.targets.isAndroidActive { self.sendAndroidTyped(text) } else { self.sendText(text) }
+            if self.targets.isAndroidActive { self.sendAndroidTyped(text); return }
+            self.sendText(text)
         }
         previewView.onSecondaryClick = { [weak self] _ in
             guard let self, self.targets.isAndroidActive else { return false }
@@ -1007,31 +1436,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         }
     }
 
-    private func sendTap(at p: CGPoint) {
+    @discardableResult private func sendTap(at p: CGPoint) -> Bool {
         if let size = wiredInputSize {
             sendWired([["tap"] + CoreDeviceControl.pointArguments(p, size: size)])
         } else if automationEnabled {
-            wda?.tap(at: p)
-        }
+            return wda?.tap(at: p) == true
+        } else { return false }
+        return true
     }
+
+    private var scrollGain: CGFloat { Swift.max(0.2, UserDefaults.standard.object(forKey: "imirror.scrollGain") as? Double ?? 3.5) }
 
     /// One fast swipe from `start` (device points). `fraction` is the finger travel as
     /// a share of the displayed frame; dy>0 = finger up = device pointer moves up.
-    private func sendScroll(from start: CGPoint, fraction: CGVector) {
+    private func sendScroll(from start: CGPoint, fraction: CGVector, local: Bool = false) {
         guard let size = inputSize else { return }
         // Since the phone can't add inertia, `gain` amplifies the swipe length so a
         // small trackpad push still travels a useful distance — it stacks on the
         // view→device scale (~2.4x) and is live-tunable via the UserDefaults key
         // "imirror.scrollGain".
-        let gain = Swift.max(0.2, UserDefaults.standard.object(forKey: "imirror.scrollGain") as? Double ?? 3.5)
-        var end = CGPoint(x: start.x + fraction.dx * gain * size.width,
-                          y: start.y - fraction.dy * gain * size.height)
+        let gain = scrollGain
+        let raw = CGVector(dx: fraction.dx * gain * size.width, dy: -fraction.dy * gain * size.height)
+        let step = local && controlMode == .wda ? ScrollBuffer.step(raw, size: size) : nil
+        let movement = step?.motion ?? raw
+        var end = CGPoint(x: start.x + movement.dx, y: start.y + movement.dy)
         end.x = Swift.min(Swift.max(end.x, 0), size.width)
         end.y = Swift.min(Swift.max(end.y, 0), size.height)
         let moved = ((end.x - start.x) * (end.x - start.x)
                    + (end.y - start.y) * (end.y - start.y)).squareRoot()
         guard moved >= 20 else { return }          // skip imperceptible swipes
-        sendDrag([start, end], flick: true)
+        if let step {
+            wda?.drag(path: [start, end], flick: true, flickMs: step.ms)
+        } else {
+            sendDrag([start, end], flick: true)
+        }
     }
 
     private func sendText(_ text: String) {
@@ -1047,7 +1485,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         return previewView.lastFrameSize
     }
 
-    private var inputSize: CGSize? { controlMode == .wired ? wiredInputSize : wda?.deviceSize }
+    private var inputSize: CGSize? {
+        controlMode.inputSize(usb: mirroring && usbCapture?.hasFrame == true ? previewView.lastFrameSize : nil,
+                              automation: wda?.deviceSize)
+    }
+
+    private var phoneReady: Bool {
+        controlMode.ready(usb: mirroring && usbCapture?.hasFrame == true,
+                          mouse: bluetoothMouse?.connected == true, wired: wiredReady,
+                          automation: health == .connected)
+    }
+
+    private var homeReady: Bool {
+        phoneReady && (controlMode != .bluetooth || bluetoothMouse?.connected == true)
+    }
+
+    private var bluetoothDetail: String {
+        if !mirroring { return "Ожидание видео по USB" }
+        return bluetoothMouse?.state ?? "Bluetooth выключен в iMirror"
+    }
+
+    private func refreshBluetooth() {
+        guard controlMode == .bluetooth, !iPhoneSuspended, !targets.isAndroidActive else { return }
+        guard !parked else { disarmControl(); return }
+        if !phoneReady {
+            disarmControl()
+        } else if !embedMode {
+            let enabled = resumeControl.matches(usbIdentity, bluetoothMouse?.target)
+            if enabled != controlEnabled {
+                controlEnabled = enabled
+                controlSwitch.state = enabled ? .on : .off
+                previewView.controlActive = enabled
+            }
+        }
+        controlSwitch.isEnabled = phoneReady
+        homeItem?.isEnabled = homeReady
+        updateRunnerStatusLabel()
+        updateHealthDot()
+        setStatus(phoneReady ? (controlEnabled ? "Управление по Bluetooth включено" : "Включи Control для управления")
+                             : bluetoothDetail)
+    }
 
     private func sendDrag(_ path: [CGPoint], flick: Bool) {
         if let size = wiredInputSize, let first = path.first, let last = path.last {
@@ -1061,6 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
 
     private func sendWired(_ commands: [[String]]) {
         guard let frameSize = wiredInputSize, case .ready(let id) = wiredState else { return }
+        usbCapture?.expectFrameAfterInput()
         wiredControl.send(commands, to: id, frameSize: frameSize) { [weak self] reason in
             guard let self, self.controlMode == .wired else { return }
             self.setWiredState(.unavailable(reason))
@@ -1088,11 +1566,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private func devicePoint(fromViewPoint p: CGPoint) -> CGPoint? {
         guard let size = inputSize, let frameSize = previewView.lastFrameSize,
               frameMatchesInput(frameSize, size) else { return nil }
-        // USB video can contain padding and non-square pixel metadata, so let
-        // AVFoundation account for it instead of comparing encoded pixels to WDA
-        // points.
-        let videoRect = previewView.captureVideoRect
-            ?? displayedImageRect(in: previewView.bounds, imageSize: frameSize)
+        // Use the same aspect-fit geometry as the color-managed image layer.
+        let videoRect = displayedImageRect(in: previewView.bounds, imageSize: frameSize)
         return mapToDevice(viewPoint: p, videoRect: videoRect, deviceSize: size)
     }
 
@@ -1130,6 +1605,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     @objc private func forceProbe() {
         if targets.isAndroidActive {
             if androidStatus == .lost { retryAndroid() }
+            return
+        }
+        if controlMode == .bluetooth {
+            if !phoneReady && mirroring {
+                if bluetoothMouse != nil { toggleMouse() }
+                toggleMouse()
+            }
+            refreshBluetooth()
             return
         }
         if controlMode == .wired { probeWired(); return }
@@ -1322,22 +1805,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             startMJPEGVideo()
             return
         }
-        let capture = USBVideoCapture(wdaFallback: automationEnabled)
+        let capture = USBVideoCapture(wdaFallback: automationEnabled, coreVideo: useCoreVideo)
         usbCapture = capture
-        previewView.setCaptureSession(capture.session)
+        let feed = capture.feed
+        let display = videoCallbacks.deliveringLatest { [weak self, weak capture] (frame: (CVPixelBuffer, CGImage?, Bool)) in
+            guard let self, let capture, self.usbCapture === capture, capture.hasFrame,
+                  !self.targets.isAndroidActive else { return }
+            let (pixel, image, submitted) = frame
+            if let image {
+                self.previewView.showCaptureFrame(image)
+            } else if !submitted {
+                self.previewView.showMetalFrame(pixel, quarter: capture.quarter, nativeSize: capture.nativeSize) { [weak capture] in
+                    mirrorLog.error("USB preview: switching to Core Graphics")
+                    capture?.useCGPreview()
+                }
+                feed.attach(self.previewView.metalPreview)
+            }
+        }
+        var lastUSBSize: CGSize?
         let deliverUSB = videoCallbacks.deliveringLatest { [weak self] (update: USBVideoUpdate) in
             guard let self else { return }
-            guard case .frame(let size) = update else {
-                guard case .unavailable(let reason) = update else { return }
-                self.previewView.clearFrame()
+            guard case .frame(let size, let identity) = update else {
+                self.usbIdentity = ""
+                let reason: String
+                let paused: Bool
+                switch update {
+                case .paused(let hint): (reason, paused) = (hint, true)
+                case .unavailable(let hint): (reason, paused) = (hint, false)
+                case .frame: return
+                }
+                // Keep only the displayed image during a same-device retry.
+                // Capture has already revoked the frame for input and export.
+                let keepPreview = paused && self.controlMode == .wired &&
+                    self.usbCapture?.coreVideo == true && self.previewView.lastFrameSize != nil
+                if keepPreview {
+                    self.previewView.cancelPointer()
+                    self.previewView.resetScroll()
+                    self.disarmControl()
+                } else {
+                    self.previewView.clearFrame()
+                }
                 self.embedFrames.clear()
                 self.mirroring = false
                 self.screenshotItem?.isEnabled = false
                 self.updateRunnerStatusLabel()
-                if self.controlMode == .wired {
-                    self.wiredControl.reset()
-                    self.setWiredState(.unavailable(reason))
-                    self.emptyStateTitle.stringValue = "Waiting for USB video"
+                if self.controlMode == .bluetooth {
+                    if !paused, self.bluetoothMouse != nil { self.toggleMouse() }
+                    self.refreshBluetooth()
+                    self.emptyStateTitle.stringValue = "Ожидание видео по USB"
+                    self.emptyStateHint.stringValue = reason
+                    self.setEmptyState(hidden: false)
+                } else if self.controlMode == .wired {
+                    if paused && self.usbCapture?.coreVideo == true {
+                        self.setWiredState(self.wiredState)
+                        if keepPreview {
+                            self.setStatus("Восстанавливаю видео… На экране последний кадр.")
+                            return
+                        }
+                        self.emptyStateTitle.stringValue = "Восстанавливаю видео"
+                    } else {
+                        self.wiredControl.reset()
+                        self.setWiredState(.unavailable(reason))
+                        self.emptyStateTitle.stringValue = "Waiting for USB video"
+                    }
                     self.emptyStateHint.stringValue = reason
                     self.setEmptyState(hidden: false)
                 } else {
@@ -1346,32 +1876,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 }
                 return
             }
+            if self.usbIdentity != identity {
+                self.usbIdentity = identity
+                if self.mirroring && self.controlMode == .bluetooth {
+                    self.disarmControl()
+                    self.refreshBluetooth()
+                }
+            }
             self.videoClock.receivedFrame(at: ProcessInfo.processInfo.systemUptime)
             self.mjpeg?.stop()
             self.mjpeg = nil
             self.lastFrame = nil
-            let previous = self.previewView.lastFrameSize
-            self.previewView.showCaptureFrame(size: size)
+            let previous = lastUSBSize
+            lastUSBSize = size
             self.screenshotItem?.isEnabled = true
             if !self.mirroring { self.updateRunnerStatusLabel() }
             self.mjpegEscalationCount = 0
             if previous != size {
+                if self.controlMode == .wired, self.mirroring {
+                    self.wiredControl.pointer.stop()
+                    self.probeWired()
+                }
                 self.wda?.refreshDisplayGeometry()
-                adaptPreviewWindow(self.window, to: size)
+                adaptPreviewWindow(self.window, to: MetalPreview.displaySize(MetalPreview.visibleSize(size, nativeSize: self.usbCapture?.nativeSize), quarter: self.usbCapture?.quarter ?? 0))
             }
             if !self.mirroring {
                 self.mirroring = true
                 self.setEmptyState(hidden: true)
                 self.updateHealthDot()
-                if self.controlMode == .wired {
+                if self.controlMode == .bluetooth {
+                    if self.bluetoothMouse == nil { self.toggleMouse() }
+                    self.refreshBluetooth()
+                } else if self.controlMode == .wired {
                     self.probeWired()
                 } else {
                     self.setStatus("Mirroring via USB video — phone stays usable.")
                 }
             }
         }
-        capture.onFrame = { deliverUSB(.frame($0)) }
-        capture.onPixelBuffer = { [embedFrames] in embedFrames.submit(pixelBuffer: $0) }
+        capture.onFrame = { deliverUSB(.frame($0, device: $1)) }
+        capture.onPixelBuffer = { [weak capture, embedFrames] pixel in
+            embedFrames.submit(pixelBuffer: pixel)
+            guard let capture else { return }
+            if capture.needsCGPreview {
+                if let image = capture.screenshot() { display((pixel, image, false)) }
+            } else {
+                display((pixel, nil, feed.submit(pixel)))
+            }
+        }
+        capture.onPause = { deliverUSB(.paused($0)) }
         capture.onUnavailable = { deliverUSB(.unavailable($0)) }
         capture.start()
         startMJPEGVideo() // keeps a preview available during USB discovery
@@ -1567,6 +2120,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             }
             return
         }
+        if controlMode == .bluetooth {
+            setHealthDot(phoneReady ? .systemGreen : .systemGray, tip: bluetoothDetail,
+                         a11y: bluetoothDetail, pulsing: false)
+            return
+        }
         if controlMode == .wired {
             let detail: String
             switch wiredState {
@@ -1649,7 +2207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             return
         }
         // Only allow arming control when actually connected.
-        guard controlMode == .wired ? wiredReady : health == .connected else {
+        guard phoneReady else {
             controlSwitch.state = .off
             controlEnabled = false
             previewView.controlActive = false
@@ -1657,6 +2215,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             return
         }
         controlEnabled = (controlSwitch.state == .on)
+        if controlMode == .bluetooth, !embedMode {
+            resumeControl.remember(usbIdentity, bluetoothMouse?.target, enabled: controlEnabled)
+        }
         previewView.controlActive = controlEnabled
         if !controlEnabled { previewView.resetScroll() }
         setStatus(controlEnabled
@@ -1665,7 +2226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     private func controlModeChanged(_ mode: ControlModeCards.Mode) {
-        let selected: ControlMode = mode == .webDriverAgent ? .wda : .wired
+        let selected: ControlMode = mode == .bluetooth ? .bluetooth : (mode == .webDriverAgent ? .wda : .wired)
         guard selected != controlMode else { return }
         controlMode = selected
         UserDefaults.standard.set(selected.rawValue, forKey: "imirror.controlMode")
@@ -1682,8 +2243,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     private func applyControlMode() {
-        modeCards.showSelection(controlMode == .wired ? .directUSB : .webDriverAgent)
-        modeRequirementsLabel.stringValue = controlMode == .wired
+        modeCards.showSelection(controlMode == .bluetooth ? .bluetooth : (controlMode == .wired ? .directUSB : .webDriverAgent))
+        modeRequirementsLabel.stringValue = controlMode == .bluetooth
+            ? "На iPhone включи AssistiveTouch и выбери этот Mac в разделе «Устройства Bluetooth». Для рисования отключи Perform Touch Gestures."
+            : controlMode == .wired
             ? "For Mac control, use macOS 27, Xcode 27, and iOS 27 or later. Connect by USB, unlock and trust the Mac, then enable Developer Mode on the iPhone."
             : "Use a runner signed for this iPhone. iMirror starts it automatically and can install a compatible bundled runner. iOS may show an Automation Running overlay."
         // While an Android phone is mirrored the new mode is stored and applied on switching back.
@@ -1704,7 +2267,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         health = .down
         downSince = nil
         wda = nil
-        automationEnabled = controlMode == .wda
+        if bluetoothMouse != nil { toggleMouse() }
+        automationEnabled = controlMode.usesAutomation
+        if let capture = usbCapture, capture.coreVideo != useCoreVideo {
+            videoCallbacks.invalidate()
+            capture.stop()
+            usbCapture = nil
+            previewView.clearFrame()
+            embedFrames.clear()
+            screenshotItem?.isEnabled = false
+            mirroring = false
+            usbIdentity = ""
+        }
         usbCapture?.setWDAFallback(automationEnabled)
         chainRecovery.reset()
         wdaHardStopped = false
@@ -1717,7 +2291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 videoCallbacks.invalidate()
                 capture.stop()
                 usbCapture = nil
-                previewView.setCaptureSession(nil)
+                previewView.clearFrame()
                 previewView.clearFrame()
                 embedFrames.clear()
                 screenshotItem?.isEnabled = false
@@ -1742,12 +2316,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 emptyStateHint.stringValue = "Plug in one iPhone, unlock it, and tap Trust."
                 setEmptyState(hidden: false)
             }
-            setWiredState(.unavailable("Checking Wired Control…"))
             startVideo()
-            probeWired()
-            let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in self?.probeWired() }
-            RunLoop.main.add(timer, forMode: .common)
-            healthTimer = timer
+            if controlMode == .bluetooth {
+                if mirroring && usbCapture?.hasFrame == true { toggleMouse() }
+                refreshBluetooth()
+            } else {
+                setWiredState(.unavailable("Checking Wired Control…"))
+                probeWired()
+                let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in self?.probeWired() }
+                RunLoop.main.add(timer, forMode: .common)
+                healthTimer = timer
+            }
         }
         updateRunnerStatusLabel()
         updateHealthDot()
@@ -1756,9 +2335,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
 
     private func probeWired() {
         guard controlMode == .wired, !settingUpWired, !iPhoneSuspended else { return }
-        wiredControl.probe { [weak self] state in
+        let nativeFrame = usbCapture?.coreVideo == true
+        var size = wiredInputSize
+        if nativeFrame { size = usbCapture?.panelSize }
+        wiredControl.probe(frameSize: size, nativeFrame: nativeFrame) { [weak self] state, quarter, nativeSize in
             guard let self, self.controlMode == .wired, !self.settingUpWired else { return }
             let next = self.wiredSetupError.map(CoreDeviceControl.State.unavailable) ?? state
+            if let capture = self.usbCapture, capture.coreVideo, let quarter,
+               capture.quarter != quarter || capture.nativeSize != nativeSize, let pixel = capture.currentPixel {
+                self.previewView.cancelPointer()
+                capture.quarter = quarter
+                capture.nativeSize = nativeSize
+                if capture.needsCGPreview, let image = capture.screenshot() {
+                    self.previewView.showCaptureFrame(image)
+                } else {
+                    self.previewView.showMetalFrame(pixel, quarter: quarter, nativeSize: nativeSize) { [weak capture] in capture?.useCGPreview() }
+                    capture.feed.attach(self.previewView.metalPreview)
+                }
+                if let size = self.previewView.lastFrameSize { adaptPreviewWindow(self.window, to: size) }
+            }
+            if case .ready(let id) = next { self.usbCapture?.selectStream(id) }
+            else { self.usbCapture?.selectStream(nil) }
             if next != self.wiredState || self.controlSwitch.isEnabled != self.wiredReady {
                 self.setWiredState(next)
             }
@@ -1767,7 +2364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
 
     private var wiredReady: Bool {
         guard case .ready = wiredState else { return false }
-        return wiredInputSize != nil
+        return wiredInputSize != nil && wiredControl.pointer.connected
     }
 
     private func setWiredState(_ state: CoreDeviceControl.State) {
@@ -1787,7 +2384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         case .unavailable(let reason): setStatus(reason)
         case .ready:
             setStatus(wiredReady ? "Wired Control ready. Turn on Control to drive the iPhone."
-                                 : "Wired input ready. Waiting for the USB screen.")
+                                 : "Подключаю USB-видео и канал касаний…")
         }
     }
 
@@ -1809,6 +2406,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     private func updateWiredSetupButton() {
+        coreVideoButton.isHidden = controlMode != .wired || !CoreDeviceControl.supported
+        coreVideoButton.state = useCoreVideo ? .on : .off
         wiredSetupButton.isHidden = controlMode != .wired || !CoreDeviceControl.supported
             || CoreDeviceControl.executable != nil
         wiredSetupButton.isEnabled = !settingUpWired
@@ -1823,6 +2422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        if item.action == #selector(pressAppSwitcher) { return switcherReady }
         if item.action == #selector(pressBack) { return targets.isAndroidActive && androidLive }
         if targets.isAndroidActive {
             if item.action == #selector(takeScreenshot) { return androidHasFrame }
@@ -1830,17 +2430,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
             return true
         }
         if item.action == #selector(takeScreenshot) { return hasVideoFrame }
-        if item.action == #selector(pressHome) { return controlMode == .wired ? wiredReady : health == .connected }
+        if item.action == #selector(pressHome) { return homeReady }
         return true
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === bluetoothItem || menuItem === keyboardItem {
+            return controlMode != .wired && !targets.isAndroidActive && (controlMode == .wda || mirroring)
+        }
+        if menuItem.action == #selector(cycleKeyboard) {
+            return controlEnabled && controlMode != .wired && !targets.isAndroidActive &&
+                keyboardItem.state == .on && bluetoothMouse?.keyboardReady == true
+        }
         if targets.isAndroidActive {
             if menuItem.action == #selector(takeScreenshot) { return androidHasFrame }
             if menuItem.action == #selector(pressHome) { return androidLive }
         }
         if menuItem.action == #selector(takeScreenshot) { return hasVideoFrame }
-        if menuItem.action == #selector(pressHome) { return controlMode == .wired ? wiredReady : health == .connected }
+        if menuItem.action == #selector(pressHome) { return homeReady }
         if menuItem.action == #selector(toggleControlFromMenu) {
             menuItem.state = controlEnabled ? .on : .off
             return controlSwitch.isEnabled          // only armable once WDA is connected
@@ -1860,6 +2467,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         let anchor: NSView = settingsButton.window != nil ? settingsButton : (window.contentView ?? settingsButton)
         let edge: NSRectEdge = anchor === settingsButton ? .maxY : .minY
         settingsPopover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+    }
+
+    private let lightLabel = NSTextField(labelWithString: "")
+    @objc private func changeLight(_ sender: NSSlider) {
+        let value = Int(sender.doubleValue.rounded())
+        previewView.setLight(value)
+        lightLabel.stringValue = "\(value)%"
+        UserDefaults.standard.set(value, forKey: PreviewView.lightKey)
     }
 
     private func buildSettingsPopover() {
@@ -1882,6 +2497,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         settingsStack = stack
 
         iPhoneGroup.addArrangedSubview(iPhoneSettingsTitle)
+
+        let light = NSSlider(value: Double(previewView.lightPercent), minValue: 40, maxValue: 100,
+                             target: self, action: #selector(changeLight(_:)))
+        light.isContinuous = true
+        light.setAccessibilityLabel("Яркость экрана iPhone")
+        light.toolTip = "Только в окне iMirror. 100% — исходное изображение."
+        light.widthAnchor.constraint(equalToConstant: 176).isActive = true
+        lightLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        lightLabel.stringValue = "\(previewView.lightPercent)%"
+        let row = NSStackView(views: [NSTextField(labelWithString: "Яркость видео"), light, lightLabel])
+        row.spacing = 10
+        row.orientation = .horizontal
+        iPhoneGroup.addArrangedSubview(row)
 
         let intro = NSTextField(labelWithString: "Choose how iMirror connects and controls your iPhone.")
         intro.font = .systemFont(ofSize: 12)
@@ -1909,6 +2537,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         wiredSetupButton.action = #selector(setUpWiredControl)
         wiredSetupButton.toolTip = "Downloads and builds the pinned ipb bridge. Requires internet on first setup."
         iPhoneGroup.addArrangedSubview(wiredSetupButton)
+        coreVideoButton.target = self
+        coreVideoButton.action = #selector(toggleCoreVideo)
+        coreVideoButton.toolTip = "Запрашивать только экран iPhone. Сними галочку для обычного захвата USB."
+        iPhoneGroup.addArrangedSubview(coreVideoButton)
         updateWiredSetupButton()
         updateRunnerStatusLabel()
 
@@ -2081,7 +2713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
     private func updateRunnerStatusLabel() {
         previewStatusLabel.stringValue = targets.isAndroidActive ? SettingsLayout.iPhoneInactivePreview
             : hasVideoFrame ? (usbCapture?.hasFrame == true
-            ? "Preview: live over USB" : "Preview: live via WebDriverAgent") : "Preview: waiting for video"
+            ? (useCoreVideo ? "Видео по USB · CoreDevice" : "Preview: live over USB") : "Preview: live via WebDriverAgent") : "Preview: waiting for video"
+        if controlMode == .bluetooth {
+            iosRunnerLabel.stringValue = bluetoothDetail
+            return
+        }
         if controlMode == .wired {
             switch wiredState {
             case .unavailable(let reason): iosRunnerLabel.stringValue = "Control: " + reason
@@ -2175,40 +2811,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         simPicker.isEnabled = !simEnabled && simEnableButton.isEnabled
     }
 
+
     @objc private func pressHome() {
         if targets.isAndroidActive { if androidLive { android.press(.home) }; return }
-        if controlMode == .wired { sendWired([["home"]]) }
+        if controlMode == .bluetooth { if homeReady { bluetoothMouse?.home() } }
+        else if controlMode == .wired {
+            if wiredControl.pointer.connected { wiredControl.pointer.home() }
+            else { sendWired([["home"]]) }
+        }
         else { wda?.home() }
     }
 
     // MARK: Helpers
 
-    private func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        return formatter.string(from: Date())
+    private var switcherReady: Bool {
+        !targets.isAndroidActive && (controlMode == .wired ? wiredReady : controlMode == .bluetooth && homeReady)
+    }
+
+    @objc private func pressAppSwitcher() {
+        guard switcherReady else { return }
+        if controlMode == .wired { wiredControl.pointer.appSwitcher() }
+        else { bluetoothMouse?.appSwitcher() }
+    }
+
+    @objc private func dismissStatus() {
+        statusHUD.isHidden = true
     }
 
     private func setStatus(_ text: String) {
         NSLog("iMirror: \(text)")
         guard statusLabel.stringValue != text else { return }
+        statusHUD.isHidden = false
         let fade = CATransition()
         fade.type = .fade
         fade.duration = 0.15
         statusLabel.layer?.add(fade, forKey: "statusText")
         statusLabel.stringValue = text
-        // The HUD grows or shrinks with the wrapped text; animate that height change.
-        guard let content = window.contentView else { return }
-        if reduceMotion {
-            content.layoutSubtreeIfNeeded()
-        } else {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.2
-                ctx.timingFunction = iMirrorEaseOut
-                ctx.allowsImplicitAnimation = true
-                content.layoutSubtreeIfNeeded()
-            }
-        }
+        statusLabel.toolTip = text
     }
 
     /// Actionable, per-cause message for a failed runner install.
@@ -2287,6 +2926,7 @@ extension AppDelegate: EmbedBackend {
         DispatchQueue.main.async { [self] in
             let info = embedFrames.info
             let path = targets.isAndroidActive ? "scrcpy"
+                : controlMode == .bluetooth ? "none"
                 : controlMode == .wired ? (CoreDeviceControl.supported ? "coredevice" : "none") : "wda"
             completion(EmbedStatus(connected: info != nil, width: info?.width ?? 0, height: info?.height ?? 0,
                                    control: path, controlReady: embedControlReady,
@@ -2381,10 +3021,6 @@ extension AppDelegate {
         presenceTick()
     }
 
-    /// iPhone presence (see IPhonePresenceLatch): set by the capture-device check, MJPEG frames or a
-    /// live WDA session; cleared only by a capture device disconnect or a go-ios `.absent`. USB
-    /// mirroring is not used as evidence because the capture-device check already covers it and
-    /// frames can outlive an unplug by a few seconds.
     private func presenceTick() {
         presenceTicks += 1
         let mjpegMirroring = mirroring && usbCapture?.hasFrame != true
@@ -2437,6 +3073,7 @@ extension AppDelegate {
     /// restart an iPhone source while Android is shown.
     private func suspendIPhone() {
         iPhoneSuspended = true
+        if bluetoothMouse != nil { toggleMouse() }
         automationEnabled = false           // inert Transport callbacks (runner install, unrecoverable)
         automationCallbacks.invalidate()    // drops queued WDA probe and session completions
         videoCallbacks.invalidate()         // drops queued USB and MJPEG frames
@@ -2457,7 +3094,6 @@ extension AppDelegate {
         lastFrame = nil
         usbCapture?.stop()
         usbCapture = nil
-        previewView.setCaptureSession(nil)
         previewView.clearFrame()
         embedFrames.clear()
         mirroring = false
@@ -2604,6 +3240,7 @@ extension AppDelegate {
         targetPopup.sizeToFit()
         applySettingsLayout()
         setToolbarItem(.target, visible: available.count > 1)
+        setToolbarItem(.appSwitcher, visible: !targets.isAndroidActive)
         setToolbarItem(.back, visible: targets.isAndroidActive)
         updateAndroidPolling()
     }

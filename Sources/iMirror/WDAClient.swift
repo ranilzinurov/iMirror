@@ -147,14 +147,15 @@ final class WDAClient {
 
     // MARK: Input (fire-and-forget — taps must feel responsive)
 
-    func tap(at p: CGPoint) {
-        guard let sid = sessionId else { return }
+    @discardableResult func tap(at p: CGPoint) -> Bool {
+        guard let sid = sessionId, !gestureInFlight else { return false }
         sendInput("/session/\(sid)/actions", pointer([
             ["type": "pointerMove", "duration": 0, "x": p.x, "y": p.y],
             ["type": "pointerDown", "button": 0],
             ["type": "pause", "duration": 40],
             ["type": "pointerUp", "button": 0],
         ]))
+        return true
     }
 
     /// Move through a path of device points (one continuous gesture).
@@ -171,16 +172,14 @@ final class WDAClient {
     /// glide. To cover distance we amplify the swipe length upstream (scroll gain),
     /// not the velocity. (Apple's iPhone-Mirroring smoothness comes from realtime HID
     /// injection + native momentum — a layer WDA can't reach.)
-    func drag(path: [CGPoint], flick: Bool = false, totalMs: Int = 300) {
+    func drag(path: [CGPoint], flick: Bool = false, totalMs: Int = 300, flickMs: Int = 70) {
         guard let sid = sessionId, let first = path.first, let last = path.last else { return }
         var steps: [[String: Any]] = [
             ["type": "pointerMove", "duration": 0, "x": first.x, "y": first.y],
             ["type": "pointerDown", "button": 0],
         ]
         if flick {
-            // 150ms = ~9 XCUITest interpolation frames: a visible slide, not a
-            // teleport. (Velocity is irrelevant — WDA can't trigger momentum.)
-            steps.append(["type": "pointerMove", "duration": 150, "x": last.x, "y": last.y])
+            steps.append(["type": "pointerMove", "duration": flickMs, "x": last.x, "y": last.y])
         } else {
             let segments = max(1, path.count - 1)
             let perSegment = max(8, totalMs / segments)
@@ -201,10 +200,8 @@ final class WDAClient {
         sendInput("/wda/homescreen", [:])
     }
 
-    /// True while a gesture POST (/actions) is outstanding. Concurrent gestures are
-    /// dropped rather than queued: serial HTTP round-trips would land hundreds of ms
-    /// after the hand stopped, reading as sticky lag — and an in-flight flick's iOS
-    /// momentum already covers the user's intent.
+    /// One pending scroll flush, consumed by the current request's completion.
+    var onGestureFinished: ((Bool) -> Void)?
     private var gestureInFlight = false
     /// Read-only view for the health monitor so it can skip probing mid-gesture.
     /// Set/cleared only on DispatchQueue.main — main-thread access only.
@@ -227,19 +224,15 @@ final class WDAClient {
                 return
             }
             gestureInFlight = true
-            // Backstop only — the request completion (below) is the real clear. It
-            // MUST exceed the gesture request timeout, or it races a still-executing
-            // gesture and lets a second one fire concurrently, which stalls WDA
-            // (single XCUITest queue) and trips the health probe into a false .down.
-            DispatchQueue.main.asyncAfter(deadline: .now() + gestureTimeoutSec + 2) { [weak self] in
-                self?.gestureInFlight = false
-            }
         }
-        send("POST", path, body, timeout: isGesture ? gestureTimeoutSec : 8) { [weak self] code, _, _ in
-            DispatchQueue.main.async {
-                if isGesture { self?.gestureInFlight = false }
-                if code == 404 { self?.sessionId = nil }
-            }
+        send("POST", path, body, timeout: isGesture ? gestureTimeoutSec : 8) { [weak self] code, _, error in
+            guard let self else { return }
+            if code == 404 { self.sessionId = nil }
+            guard isGesture else { return }
+            self.gestureInFlight = false
+            let finished = self.onGestureFinished
+            self.onGestureFinished = nil
+            finished?(error == nil && (200..<300).contains(code ?? 0))
         }
     }
 
@@ -265,6 +258,8 @@ final class WDAClient {
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
+        // Bound the task itself so an old watchdog cannot unlock a newer gesture.
+        cfg.timeoutIntervalForResource = timeout + 2
         cfg.waitsForConnectivity = false
         cfg.httpMaximumConnectionsPerHost = 1
         let oneShot = URLSession(configuration: cfg)

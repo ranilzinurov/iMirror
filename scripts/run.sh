@@ -44,6 +44,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/iMirror"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources/licenses"
+cp "$ROOT/Resources/iPhoneUse-LICENSE.txt" "$APP/Contents/Resources/licenses/"
 [[ -f "$ROOT/Resources/AppIcon.icns" ]] && cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 # Bundle the go-ios binary so the app can manage the USB forward itself
@@ -59,7 +61,7 @@ fi
 mkdir -p "$APP/Contents/Resources/mcp-server"
 cp "$ROOT/mcp-server/imirror_mcp.py" "$ROOT/mcp-server/wda_bringup.py" "$ROOT/mcp-server/android_backend.py" "$APP/Contents/Resources/mcp-server/"
 mkdir -p "$APP/Contents/Resources/scripts"
-cp "$ROOT/scripts/setup-coredevice.sh" "$APP/Contents/Resources/scripts/"
+cp "$ROOT/scripts/setup-coredevice.sh" "$ROOT/scripts/ipb-usb.patch" "$APP/Contents/Resources/scripts/"
 
 [[ -f "$ROOT/mcp-server/requirements.txt" ]] && \
     cp "$ROOT/mcp-server/requirements.txt" "$APP/Contents/Resources/mcp-server/" || true
