@@ -74,6 +74,8 @@ final class PreviewView: NSView {
     private(set) var lastFrameSize: CGSize?
 
     // View-space callbacks (AppDelegate transforms to device coordinates).
+    var photoDown: ((NSEvent, CGPoint) -> Bool)?
+    let phonePhotos = PhonePhotos()
     var onTap: ((CGPoint) -> Void)?
     var onDrag: (([CGPoint], _ flick: Bool) -> Void)?   // path + fast-release flag
     var onScroll: ((_ at: CGPoint, _ delta: CGVector) -> Void)?  // trackpad scroll
@@ -217,6 +219,7 @@ final class PreviewView: NSView {
     }
 
     func cancelPointer() {
+        phonePhotos.cancelHold()
         endHorizontal()
         activeMouse?.cancelMouse()
         activeMouse = nil
@@ -432,9 +435,15 @@ final class PreviewView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !phonePhotos.holdingRight else { return }
         let p = convert(event.locationInWindow, from: nil)
         endHorizontal()
         resetScroll()
+        if mouseClient?() != nil, phonePhotos.inGallery, photoDown?(event, p) == true {
+            downPoint = p
+            dragSamples = [(p, event.timestamp)]
+            return
+        }
         if let mouse = mouseClient?(), let position = mousePosition?(p), mouse.begin(position) {
             activeMouse = mouse
             downPoint = nil
@@ -448,11 +457,41 @@ final class PreviewView: NSView {
     override func rightMouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if onSecondaryClick?(point) == true { return }
-        super.rightMouseDown(with: event)
+        guard activeMouse == nil, downPoint == nil, !phonePhotos.holding,
+              mouseClient?() != nil, phonePhotos.inGallery else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        endHorizontal()
+        resetScroll()
+        if photoDown?(event, point) != true {
+            phonePhotos.status?(phonePhotos.matchFailure)
+        }
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard phonePhotos.holdingRight else { super.rightMouseDragged(with: event); return }
+        _ = phonePhotos.moved(event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard phonePhotos.holdingRight else { super.rightMouseUp(with: event); return }
+        phonePhotos.cancelHold()
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !phonePhotos.holdingRight else { return }
         let p = convert(event.locationInWindow, from: nil)
+        if phonePhotos.holding {
+            if phonePhotos.moved(event) {
+                if !phonePhotos.holding { downPoint = nil }
+                return
+            }
+            if let downPoint, let mouse = mouseClient?(), let position = mousePosition?(downPoint), mouse.begin(position) {
+                activeMouse = mouse
+                self.downPoint = nil
+            }
+        }
         if let mouse = activeMouse {
             if let position = mousePosition?(p) { mouse.move(position) }
             return
@@ -462,6 +501,12 @@ final class PreviewView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !phonePhotos.holdingRight else { return }
+        if phonePhotos.released(), let downPoint, let mouse = mouseClient?(), let position = mousePosition?(downPoint) {
+            self.downPoint = nil
+            if mouse.begin(position) { mouse.finish() }
+            return
+        }
         let up = convert(event.locationInWindow, from: nil)
         if let mouse = activeMouse {
             if let position = mousePosition?(up) { mouse.move(position) }
@@ -688,6 +733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         didSet {
             if !controlEnabled && oldValue {
                 wiredControl.pointer.cancelMouse()
+                previewView.phonePhotos.clearFrame()
                 previewView.cancelPointer()
                 bluetoothMouse?.cancelMouse()
             }
@@ -838,6 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.global(qos: .utility).async { TransferSession.sweep() }
         buildMainMenu()
         buildWindow()
         // Surface a terminal-looking state if the WDA runner just can't start
@@ -917,6 +964,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         mirroring = false
         previewView.clearFrame()
         embedFrames.clear()
+        previewView.phonePhotos.disconnect()
         screenshotItem?.isEnabled = false
         if bluetoothMouse?.connected == false { toggleMouse() }
         return true
@@ -947,6 +995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        previewView.phonePhotos.stop()
         bluetoothMouse?.stop()
         stopEmbedServer()
         automationEnabled = false
@@ -997,6 +1046,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         ctrlItem.submenu = ctrlMenu
         let shot = ctrlMenu.addItem(withTitle: "Скопировать снимок экрана", action: #selector(takeScreenshot), keyEquivalent: "s")
         shot.target = self
+        let photos = ctrlMenu.addItem(withTitle: "Обновить медиатеку iPhone", action: #selector(openPhonePhotos), keyEquivalent: "p")
+        photos.keyEquivalentModifierMask = [.command, .shift]
+        photos.target = self
+        ctrlMenu.addItem(withTitle: "Очистить кэш медиатек iPhone", action: #selector(clearPhotoCache), keyEquivalent: "").target = self
         let home = ctrlMenu.addItem(withTitle: "Home", action: #selector(pressHome), keyEquivalent: "h")
         home.keyEquivalentModifierMask = [.command, .shift]
         home.target = self
@@ -1375,6 +1428,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let self, self.controlEnabled, !self.targets.isAndroidActive,
                   self.controlMode == .wda else { return nil }
             return self.wda
+        }
+        previewView.phonePhotos.view = previewView
+        previewView.phonePhotos.status = { [weak self] in self?.setStatus($0) }
+        previewView.photoDown = { [weak self] event, p in
+            guard let self, !self.targets.isAndroidActive, self.usbCapture?.hasFrame == true,
+                  let size = self.previewView.lastFrameSize else { return false }
+            let rect = self.displayedImageRect(in: self.previewView.bounds, imageSize: size)
+            guard let pos = mapToDevice(viewPoint: p, videoRect: rect, deviceSize: CGSize(width: 1, height: 1)) else { return false }
+            return self.previewView.phonePhotos.begin(event, imageRect: rect, point: pos)
         }
         previewView.onTap = { [weak self] viewPoint in
             guard let self, self.controlEnabled else { return }
@@ -1821,6 +1883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 }
                 feed.attach(self.previewView.metalPreview)
             }
+            if self.controlEnabled { self.previewView.phonePhotos.observe(pixel) }
         }
         var lastUSBSize: CGSize?
         let deliverUSB = videoCallbacks.deliveringLatest { [weak self] (update: USBVideoUpdate) in
@@ -1834,6 +1897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 case .unavailable(let hint): (reason, paused) = (hint, false)
                 case .frame: return
                 }
+                if !paused { self.previewView.phonePhotos.disconnect() }
                 // Keep only the displayed image during a same-device retry.
                 // Capture has already revoked the frame for input and export.
                 let keepPreview = paused && self.controlMode == .wired &&
@@ -2435,6 +2499,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(clearPhotoCache) { return previewView.phonePhotos.canClearCache }
+        if menuItem.action == #selector(openPhonePhotos) { return !targets.isAndroidActive && usbCapture?.hasFrame == true }
         if menuItem === bluetoothItem || menuItem === keyboardItem {
             return controlMode != .wired && !targets.isAndroidActive && (controlMode == .wda || mirroring)
         }
@@ -2811,6 +2877,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         simPicker.isEnabled = !simEnabled && simEnableButton.isEnabled
     }
 
+    @objc private func clearPhotoCache() { previewView.phonePhotos.clearCache() }
+    @objc private func openPhonePhotos() { previewView.phonePhotos.refresh() }
 
     @objc private func pressHome() {
         if targets.isAndroidActive { if androidLive { android.press(.home) }; return }
