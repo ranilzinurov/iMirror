@@ -2,7 +2,7 @@ import AppKit
 
 /// Native radio controls with a description for each input mode.
 final class ControlModeCards: NSStackView {
-    enum Mode: Int { case directUSB, webDriverAgent }
+    enum Mode: Int { case bluetooth, directUSB, webDriverAgent }
 
     var onSelection: ((Mode) -> Void)?
     private var radios: [Mode: NSButton] = [:]
@@ -14,11 +14,13 @@ final class ControlModeCards: NSStackView {
         orientation = .vertical
         alignment = .leading
         spacing = 8
+        addCard(.bluetooth, width: width, title: "USB + Bluetooth", symbol: "computermouse",
+                description: "Видео по USB, мышь и клавиатура по Bluetooth. Работает без WebDriverAgent.")
         addCard(.directUSB, width: width, title: "Direct USB", symbol: "cable.connector",
                 description: "Live USB preview. Add Wired Control for taps, swipes, and typing through Apple’s CoreDevice.")
         addCard(.webDriverAgent, width: width, title: "WebDriverAgent", symbol: "point.3.connected.trianglepath.dotted",
-                description: "Control the iPhone with XCTest and give agents access to the accessibility tree.")
-        showSelection(.directUSB)
+                description: "Резервное управление через XCTest. Требуется подписанный WebDriverAgent.")
+        showSelection(.bluetooth)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -28,8 +30,8 @@ final class ControlModeCards: NSStackView {
             let selected = mode == selection
             radio.state = selected ? .on : .off
             let badge = badges[mode]
-            badge?.stringValue = mode == .directUSB
-                ? (selected ? "Default · Selected" : "Default") : (selected ? "Selected" : "")
+            badge?.stringValue = mode == .bluetooth
+                ? (selected ? "Основной · Выбран" : "Основной") : (selected ? "Выбран" : "")
             badge?.textColor = selected ? .controlAccentColor : .secondaryLabelColor
             cards[mode]?.borderColor = selected
                 ? .controlAccentColor.withAlphaComponent(0.65) : .separatorColor

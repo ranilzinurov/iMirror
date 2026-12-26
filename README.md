@@ -31,23 +31,72 @@ Features:
   tested phone, with an isolated probe reaching 59.4 FPS. These are observed
   capture rates, not a guarantee for every device or workload. See the
   [measurement summary](docs/performance/usb-capture-2026-11-06.json).
-  The preview follows screen-size and orientation changes and saves PNG screenshots.
-- **Audio routing.** Fast USB capture may route iPhone audio to the Mac.
+  The preview follows screen-size and orientation changes and copies PNG screenshots to the clipboard.
+- **Experimental CoreDevice video.** In Direct USB, select **Видео через CoreDevice (эксперимент)** to stream the screen over the developer tunnel.
+  This mode uses the pinned ipb-video helper and private Apple frameworks.
+  macOS may ask to allow incoming packets for ipb-video.
+  The ipb-surface1 bridge sends a Mach right for each decoded IOSurface.
+  iMirror verifies the helper PID and wraps that same surface in a pixel buffer
+  for Metal. The preview skips JPEG encoding and decoding. The channel holds
+  at most one pending surface and the pixel buffer pins it until GPU completion.
+  CoreDevice can stop sending frames on a static screen. iMirror waits
+  up to 90 seconds while idle, or five seconds after the first unanswered
+  input from the Mac. Connection probes do not count as input. During a
+  timeout retry the last image stays visible with a recovery message.
+  Control switches off and screenshots wait for a fresh frame. Enable
+  Control again after recovery. Each new stream gets 20 seconds to deliver
+  its first frame. A disconnect clears the image.
+  CoreDevice sends pixels in panel coordinates on the tested iPhone 11.
+  The wired probe checks panel geometry and orientation. For native streams,
+  the preview and PNG screenshots trim up to 16 pixels of right and bottom
+  padding using the integrated panel size before rotation. Pointer mapping
+  uses the visible image. Scaled streams retain the full frame.
+  Metal rotates the
+  preview during rendering and the pointer maps touches back to panel axes.
+  Rotation can take one probe interval (about four seconds).
+  After layer setup, capture submits directly to a Metal worker. It takes the
+  newest pending frame after acquiring a drawable. The capture log reports
+  arrival and presentation rates and maximum gaps separately every five seconds.
+  Idle screen intervals count toward gaps. If the stream fails, iMirror retries
+  the same source without starting System
+  Capture. Audio routing remains under iOS control. Older installations should
+  run Set Up Wired Control to install the matching helper.
   WebDriverAgent mode can fall back to MJPEG when USB video is unavailable.
 - **Android over adb (MCP).** The MCP server can also drive one USB-connected
   Android phone (`imirror-android` profile) with the same `device_*` tools. It
   needs adb and USB debugging, and was developed against a Samsung Galaxy A54 on
   Android 17. See [mcp-server/README.md](mcp-server/README.md#running-against-an-android-phone).
-- **Toolbar** — Screenshot, an input status dot, Control, Settings, and Home.
+- **Toolbar** — Screenshot, an input status dot, Control, Settings, App Switcher, and Home.
 - **Control** — tap, drag, two-finger trackpad scroll (with flick detection),
   type, Home, driven from the preview.
 - **Agent control + test reports** — a full set of `device_*` MCP tools (`ios_*` kept as
   deprecated aliases on the iOS profiles), opt-in run
   recording, cover/TOC/infographics HTML reports (see
   [MCP server](#mcp-server-drive-the-phone-from-claude)).
-- **Direct USB** opens live video by default. On an Apple silicon Mac with
+- **USB + Bluetooth** is the default. USB carries the picture and Bluetooth carries
+  local input. This mode requires no WDA runner, signing, tunnel or port forwarding.
+  The selected mode persists across launches. A disconnect disarms Control.
+- **Direct USB** is an alternative. On an Apple silicon Mac with
   macOS 27 and Xcode 27 or later, choose **Set Up Wired Control** in Settings to
   control an iPhone running iOS 27 or later with Developer Mode enabled.
+  Turn on Control when Wired Control is ready. Single-panel phones such as
+  iPhone 11 can report an unnamed touchscreen. Direct USB accepts that
+  fallback only for a single integrated panel. Ordinary drags stream during contact.
+  Direct USB limits vertical mouse wheel bursts to 8% of the preview height
+  plus 1.25 heights per second. Excess motion is discarded. Each accepted
+  wheel tick starts immediately when idle and is spread across five samples
+  at a target of 60 Hz. Successive ticks overlap. Reversing direction drops
+  the remaining movement. The timer stops when idle. Phased trackpad
+  gestures and horizontal swipes keep their existing sensitivity.
+  The pinned ipb build applies scripts/ipb-usb.patch. The ipb-surface1 helper
+  keeps a single UniversalHID connection for touches, scrolling, physical
+  keystrokes, Home and App Switcher. App Switcher releases any held touch
+  and sends two Home presses together on the USB queue, without AssistiveTouch.
+  The app waits for a barrier before enabling Control.
+  Only consecutive pending movement updates coalesce. Closing the pipe
+  releases held contact. After a failure, re-enable Control when ready.
+  Text paste and unmapped keys
+  can still use the command-line bridge.
 - **WebDriverAgent** in Settings starts XCTest control and supports accessibility
   tools. It needs a runner signed for the connected device. iOS may show the
   "Automation Running" overlay.
@@ -112,8 +161,9 @@ no Go, and no `tools/` setup.
 2. Open iMirror and allow Camera access if prompted. macOS uses this permission
    for the phone's USB screen video. The phone stays unlocked; fast capture may
    route its audio to the Mac.
-3. In **Settings**, set up Wired Control for **Direct USB** or select
-   **WebDriverAgent**. When the status dot turns green, flip **Control**.
+3. Allow Bluetooth, pair the Mac through AssistiveTouch and turn on **Control**
+   once the dot turns green. For XCTest automation explicitly select **WebDriverAgent**.
+   Only that mode uses the signed runner described below.
 
 > **One Apple caveat:** the bundled runner is dev-signed for registered devices.
 > A brand-new iPhone that isn't in the signing profile can't be auto-installed —
@@ -198,10 +248,15 @@ Then install WebDriverAgent on the device once (Xcode):
 On launch the app starts USB video and restores the selected control mode.
 The phone stays unlocked. Fast USB capture may move its audio to the Mac.
 iOS shows the "Automation Running" overlay while WebDriverAgent runs.
-The mirror appears as soon as frames start arriving. **Screenshot**
-saves a PNG of the latest frame to `~/Pictures` and shows a thumbnail in the
-window's lower-right corner: drag it into Finder, Slack or an editor to drop the
-file there, or click it to open it in Preview. It fades after a few seconds.
+The mirror appears as soon as frames start arriving. **Screenshot** (⌘S)
+copies the current frame to the Mac clipboard as PNG without creating a file.
+Use ⌘V to paste. A fixed 36-point status strip below the video shows up to two lines. Hover to read the full message. The × dismisses the message without resizing the preview.
+A different status makes the strip visible again.
+
+In USB + Bluetooth mode, the overlapping rectangles next to Home send mouse
+button 2. In AssistiveTouch → Devices → your Mac, choose Customize Additional
+Buttons, press the overlapping rectangles in iMirror and assign App Switcher.
+If Button 2 is already listed, edit its action directly. Home stays on button 3.
 
 Flip the **Control** switch to send taps / swipes / typing from the preview; an
 accent-colored outline around the mirror shows while Control is on.
@@ -226,14 +281,41 @@ busy UI does not replay a backlog. To force this backend for diagnostics:
 IMIRROR_VIDEO_MODE=mjpeg /Applications/iMirror.app/Contents/MacOS/iMirror
 ```
 
-**Control.** The preview sends input through Apple’s CoreDevice in Direct USB
-mode or through XCTest in WebDriverAgent mode. Control starts off. Use the
-toolbar switch when the status dot is green.
+**Control.** The preview uses Bluetooth by default, Apple’s CoreDevice in Direct USB
+mode or through XCTest in WebDriverAgent mode. Control starts off for a new pair. Use the toolbar switch when the status dot is green. Standalone Bluetooth mode remembers the last enabled combination of USB capture device and Bluetooth host as a local hash. Turning Control off clears that choice. A new pairing may require enabling it again.
 
-Scrolling is two-finger trackpad scroll (or click-drag): the gesture is mapped to
-a WDA swipe over the same path, respecting the system Natural-Scroll direction. A
-fast release is detected as a *flick* and sent as one quick swipe so the scroll
-jumps rather than crawling 1:1. Note WDA can't trigger iOS inertial momentum — a
+In standalone Bluetooth mode, closing the window (red button or ⌘W) stops input, USB capture and media sharing, keeping the app and any connected HID session running. Finish imports before closing. Reopen via Dock, Spotlight or Window → Показать iMirror (⌘1). Quit with ⌘Q to stop Bluetooth as well.
+
+**USB + Bluetooth.** The mouse starts when USB video is live. Grant Bluetooth access and pair only your own
+iPhone. Enable AssistiveTouch under Settings → Accessibility → Touch →
+AssistiveTouch. Open Devices → Bluetooth Devices there and select the Mac's
+computer name (it can already say Connected) or iMirror. Confirm matching
+pairing codes on both devices. A Bluetooth connection alone does not confirm
+that the mouse reports have been subscribed to.
+The menu shows subscription status. Once one host subscribes to both mouse
+reports, local left clicks, holds, live drags, vertical scrolling and horizontal swipes use BLE.
+The preview positions the pointer before pressing the mouse button. A drag
+streams during contact and is never replayed via WDA on release. Control resumes after live video and both pointer subscriptions return for the remembered pair. Horizontal trackpad motion uses one held drag until lift. For continuous
+drawing turn off Perform Touch Gestures in AssistiveTouch. This affects all
+pointer devices on iPhone. USB video is unchanged.
+When iOS subscribes to the keyboard report, Controls → Клавиатура Bluetooth
+sends physical letter, number and punctuation keys, Shift, Tab, Return,
+Space and Backspace using the iPhone hardware layout. Use ⇧⌘L or Controls →
+Сменить раскладку iPhone to cycle the iPhone language via Control-Space.
+Disabling the keyboard stops key forwarding in Bluetooth mode. Home (⇧⌘H) sends mouse button 3. To assign it once, open AssistiveTouch → Devices → your Mac →
+Customise Additional Buttons on the iPhone, click Home in the iMirror toolbar, then select Home on the iPhone.
+This mapping applies to button 3 for that Mac while AssistiveTouch is enabled. A cached mouse-only pairing may require
+pairing again before the keyboard appears.
+Select WebDriverAgent in Settings for fallback input or accessibility tools. Embedded remote control is unavailable in Bluetooth mode. Adapted from
+[iphone-use](https://github.com/xhoantran/iphone-use/tree/bc0fe36e78ec5a3af095c813574e3a8b7bbea4dd)
+under MIT (Resources/iPhoneUse-LICENSE.txt).
+
+Local wheel and trackpad scrolling reverse only the vertical axis relative to the original preview.
+In WDA mode, two-finger scrolling starts during contact. Only one swipe runs at a time. Motion while busy is combined into one
+pending swipe and discarded after 120 ms of inactivity, cancellation, or
+disarming control. Local WDA scrolls request 40–55 ms per step, softening bursts beyond 10% of the screen. WDA mouse flicks still request 70 ms. WDA
+drags still replay on release to preserve the path. The tap indicator means
+the client accepted the request, not that the phone completed it. Note WDA can't trigger iOS inertial momentum — a
 swipe moves content ~1:1 and stops on release — so distance comes from a longer
 swipe, not a faster one (the macOS momentum tail is intentionally dropped, since
 the phone can't coast). The XCUITest "wait for quiescence" idle-wait is disabled
@@ -403,8 +485,10 @@ distribute the notarized DMG directly.
 
 - **Working:** video mirror, screenshot, and control (tap, drag, two-finger
   trackpad scroll with flick detection, type incl. backspace/return/tab, Home).
-  Fast USB video may route phone audio to the Mac. iMirror does not currently
-  add audio playback.
+  iMirror disables separate audio input ports before USB video capture and does
+  not play audio. iOS may still list only System Capture as the playback
+  destination. Close the mirror window (⌘W in USB + Bluetooth mode) to stop
+  capture, then reopen it with ⌘1 to resume video.
 - **Not currently available:** recording to mp4.
 - **macOS only** by design. Cross-platform would mean the libusb /
   `quicktime_video_hack` path — a different architecture.
@@ -454,3 +538,15 @@ Theophilus RexDanquah — [rexdanquah.dev](https://rexdanquah.dev)
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Bluetooth reconnection (local macOS build)
+
+When USB video pauses with the same capture device still present, iMirror disarms Control but keeps the Bluetooth service and media volume alive. A disconnect tears them down. When USB video returns, iMirror waits for both pointer reports from the iPhone. With no subscriptions it retries advertising twice at six-second intervals. If the phone subscribed to Service Changed but did not finish registering the pointer, iMirror can request rediscovery. If Control stays grey, select this Mac in AssistiveTouch → Devices → Bluetooth Devices on the iPhone. Click the grey connection dot to restart the Bluetooth service manually. Enable Control once the dot turns green.
+
+### USB preview on Metal (local macOS build)
+
+Core Image renders the captured pixel buffer directly into an sRGB Metal drawable. The renderer keeps one pending frame and replaces it with the newest frame during GPU work. Screenshots and thumbnail matching still request full-size sRGB images on demand. The library heading scan uses the pixel buffer directly. Brightness and the control outline are separate layers.
+
+If Metal is unavailable or three consecutive draw attempts fail, the current capture session falls back to Core Graphics. To force the previous preview, quit iMirror with ⌘Q, run `defaults write com.local.imirror imirror.disableMetal -bool true`, then reopen. To restore automatic selection, quit, run `defaults delete com.local.imirror imirror.disableMetal`, and reopen.
+
+To inspect the presentation rate, run `log stream --level info --predicate 'process == "iMirror" AND eventMessage CONTAINS "Metal presented"'` while the window is visible. Each sample covers approximately ten seconds. Occlusion and sleep can pause presentation. These figures measure drawable presentation, not input latency or the number of unique source images.

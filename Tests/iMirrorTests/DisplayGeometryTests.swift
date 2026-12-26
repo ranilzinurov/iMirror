@@ -14,8 +14,17 @@ final class DisplayGeometryTests: XCTestCase {
                      NSSize(width: 2532, height: 1170), NSSize(width: 1170, height: 2532)] {
             adaptPreviewWindow(window, to: size)
             let content = window.contentRect(forFrameRect: window.frame).size
-            XCTAssertEqual(content.width / content.height, size.width / size.height, accuracy: 0.01)
+            XCTAssertEqual(content.width / previewArea(content).height, size.width / size.height, accuracy: 0.01)
             XCTAssertTrue(window.frame.width.isFinite)
+        }
+    }
+
+    func testResizePreservesVideoRatioOutsideStatusStrip() {
+        let current = CGSize(width: 350, height: 736)
+        for proposed in [CGSize(width: 400, height: 736), CGSize(width: 350, height: 836)] {
+            let resized = resizedMirrorContent(current: current, proposed: proposed, video: CGSize(width: 1, height: 2))
+            XCTAssertEqual(resized, CGSize(width: 400, height: 836))
+            XCTAssertEqual(previewArea(resized).height, 800)
         }
     }
 
