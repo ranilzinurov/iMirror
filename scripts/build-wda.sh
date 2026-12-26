@@ -39,7 +39,7 @@ WDA_SOURCE="${WDA_SOURCE:-$ROOT/tools/WebDriverAgent}"
 PROJ="$WDA_SOURCE/WebDriverAgent.xcodeproj"
 : "${DEVELOPMENT_TEAM:?set DEVELOPMENT_TEAM to your paid Apple Team id}"
 DERIVED="$ROOT/build/wda-derived"
-BUNDLE_ID="com.local.imirror.WebDriverAgentRunner"
+BUNDLE_ID="com.local.imirror.u5C2F4A794.WebDriverAgentRunner"
 DISPLAY_NAME="iMirror"
 
 # Additive Xcode-27 accommodation: only set when the device SDK's own
