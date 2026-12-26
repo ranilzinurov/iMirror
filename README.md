@@ -95,7 +95,7 @@ Features:
   The app waits for a barrier before enabling Control.
   Only consecutive pending movement updates coalesce. Closing the pipe
   releases held contact. After a failure, re-enable Control when ready.
-  Text paste and unmapped keys
+  Photo holds keep their selection delay. Text paste and unmapped keys
   can still use the command-line bridge.
 - **WebDriverAgent** in Settings starts XCTest control and supports accessibility
   tools. It needs a runner signed for the connected device. iOS may show the
@@ -538,6 +538,20 @@ Theophilus RexDanquah — [rexdanquah.dev](https://rexdanquah.dev)
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### USB photo and video export (local macOS build)
+
+With Bluetooth Control on, open the three-column Photos Library grid (English or Russian). Wait for the ready message. Right-drag a recognized thumbnail in any direction to export immediately, with no hold delay or scroll threshold. Releasing the right button without moving cancels the preview. With the left button, drag sideways or hold for 150 ms and drag in any direction. A quick vertical motion scrolls on the phone. A tap still opens the item. The live image stays visible beneath an invisible grid. iMirror prepares visible file bindings and previews in the background, checks the grid against the displayed frame on press and falls back to matching one tile if needed. Check the drag preview before releasing. Use ⇧⌘P to refresh. A single missed Library heading scan no longer clears gallery mode immediately. When the original is already cached, iMirror offers an independent local APFS clone if supported. The first drag advertises a standard file URL for apps accepting Finder drops. Large videos can take time to preview or import. Keep iMirror open and the iPhone connected until the destination finishes copying. For persistent links, copy to Finder first.
+
+Local Vision header detection triggers indexing of available JPEG previews in PhotoData/Thumbnails/V2 for DCIM stills and MOV, MP4 and M4V files. No item count or original size cap. Matching estimates row boundaries from repeated horizontal edges. For similar thumbnails it checks two distinct neighbouring images and allows one skipped file on either side when the grid is aligned. When too few cells match, the background scan tries alternate row offsets and checks file ordering. Duplicate file assignments are rejected in the prepared grid. For up to six unresolved cells between two distinct matches, iMirror checks ordered runs of thumbnails with up to two skipped files. A cell is assigned only if all plausible runs agree on its file. iMirror remembers directly adjacent matched cells in both directions for the current USB index. It checks each inferred thumbnail against the current grid, uses these links when comparing possible row offsets, and discards conflicting links on reordering. Recovered cells do not teach additional links. Neighbour links survive restarts. The app remaps them by thumbnail identity and drops links when either endpoint changes or the number of files between them changes. A trailing scan covers the last frame after scrolling stops. A right press before that scan finishes checks one layout immediately. This is a visual estimate and can fail on duplicates or reordered items. Unrecognised gestures stay on the phone. Cloud-only originals and Live Photo motion components without their own thumbnail are unavailable.
+
+Requires one trusted USB device and the uv iMount environment at ~/.local/share/uv/tools/imount/bin/python. PhonePhotos.py verifies device identity and uses AFC with a read-only iMount WebDAV server bound to 127.0.0.1 on a random port. macOS mounts it privately with nobrowse. The root lists no files. A 150 ms left-button hold on a matched cell or a drag grants a random path for one original and starts a shared sequential download in 1 MiB chunks. Reads wait for their requested range. A hold without dragging or a cancelled drag may populate the cache. The pasteboard chooses a complete local clone if available at the first URL request, otherwise it uses the mounted URL. Applications can request this early. The preview is never substituted for the original. The helper unmounts and removes the cache on normal disconnect or exit. If mounting fails, file promises remain available. URL-only apps may then need another drag after the download.
+
+After the first successful scan, iMirror keeps JPEG thumbnails, matching samples and neighbour links under `~/Library/Caches/com.local.imirror/PhotoIndex-v1`, separated by a hash of the USB device identifier. On the next scan it lists DCIM and compares thumbnail paths, sizes, creation and modification times before reusing local data. The phone must still be connected and accessible. Removed previews are pruned on the next successful scan. Originals remain temporary. Use Controls → Очистить кэш медиатек iPhone to erase saved indexes for all phones. Existing session thumbnails remain available until exit. A subsequent scan builds a new cache.
+
+The bridge checks temporary originals and private APFS copies once a minute and removes idle data after 30 minutes. Downloads in progress and active WebDAV readers are excluded. Later WebDAV reads can fetch the original again while the phone remains available. Fallback transfers schedule removal 30 minutes after the last drag, behind queued copies. Disconnect or quit clears session transfers. On startup iMirror also checks tagged temporary folders left by dead processes and skips mounted or nonempty Media directories. Only use a permanent Finder copy for editors that retain links.
+
+Run the USB-free bridge tests with `~/.local/share/uv/tools/imount/bin/python -IB Tests/PhonePhotosTests.py`.
 
 ### Bluetooth reconnection (local macOS build)
 
