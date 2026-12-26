@@ -73,7 +73,7 @@ fi
 mkdir -p "$APP/Contents/Resources/mcp-server"
 cp "$ROOT/mcp-server/imirror_mcp.py" "$ROOT/mcp-server/wda_bringup.py" "$ROOT/mcp-server/android_backend.py" "$APP/Contents/Resources/mcp-server/"
 mkdir -p "$APP/Contents/Resources/scripts"
-cp "$ROOT/scripts/setup-coredevice.sh" "$APP/Contents/Resources/scripts/"
+cp "$ROOT/scripts/setup-coredevice.sh" "$ROOT/scripts/ipb-usb.patch" "$APP/Contents/Resources/scripts/"
 
 [[ -f "$ROOT/mcp-server/requirements.txt" ]] && \
     cp "$ROOT/mcp-server/requirements.txt" "$APP/Contents/Resources/mcp-server/" || true

@@ -1,0 +1,303 @@
+diff --git a/Makefile b/Makefile
+index 34241a0..86eee55 100644
+--- a/Makefile
++++ b/Makefile
+@@ -69,7 +69,7 @@ $(TARGET): $(OBJS)
+ 
+ 
+ $(VIDEO_TARGET): $(SOURCES_DIR)/video_stream.m | $(BUILD_DIR)
+-	clang -fobjc-arc \
++	clang -fobjc-arc -O2 -framework IOSurface \
+ 		-o $@ $< \
+ 		-framework Foundation -framework CoreMedia -framework CoreVideo -lobjc \
+ 		-Xlinker -undefined -Xlinker dynamic_lookup
+diff --git a/Sources/action_sender.m b/Sources/action_sender.m
+index 6507301..c4753a6 100644
+--- a/Sources/action_sender.m
++++ b/Sources/action_sender.m
+@@ -3,6 +3,7 @@
+ #include <uuid/uuid.h>
+ #include <execinfo.h>
+ #include <signal.h>
++#include <os/log.h>
+ #include <errno.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -1258,6 +1259,66 @@ static void watchdog_handler(int signo) {
+     _exit(5);
+ }
+ 
++extern void imirror_home_report(int, void *);
++extern void imirror_complete_report(void);
++
++// One ACK per record. A lost connection must never replay an input on another phone.
++static void stream_input(xpc_remote_connection_t remote, uint64_t screen) {
++    char line[96];
++    bool held = false;
++    double x = 0, y = 0;
++    unsigned moves = 0;
++    double start = 0;
++    signal(SIGPIPE, SIG_IGN);
++    alarm(0);
++    while (!g_remote_error && !g_failures && fgets(line, sizeof line, stdin)) {
++        @autoreleasepool {
++            alarm(3);
++            char op = line[0];
++            unsigned a, b;
++            if (op == 'P') {
++                send_coredevice_hid_barrier(remote, 0);
++            } else if (op == 'H') {
++                uint64_t down[2], up[2];
++                imirror_home_report(1, down);
++                imirror_home_report(0, up);
++                note_result("home down", coredevice_send_universalhid_hid_report(remote, down, 0x402));
++                usleep(40000);
++                note_result("home up", coredevice_send_universalhid_hid_report(remote, up, 0x402));
++            } else if (op == 'K' && sscanf(line+1,"%u %u",&a,&b)==2 && a<=231 && b<=231) {
++                uint64_t words[2];
++                if (uhid_make_keyboard_pair_hid_report(a,b,words)!=sizeof words) break;
++                note_result("key",coredevice_send_universalhid_hid_report(remote,words,0x200));
++                usleep(5000);
++                send_coredevice_keyboard_report(remote,0x200,0,false,0);
++            } else if ((op=='D'||op=='M'||op=='U') && sscanf(line+1,"%u %u",&a,&b)==2 &&
++                       a<=32767 && b<=32767 && (op=='D' ? !held : held)) {
++                double nx = a/32767.0, ny = b/32767.0;
++                if (op == 'D') { moves=0; start=NSProcessInfo.processInfo.systemUptime; }
++                if (op == 'M') {
++                    // Fast wheel ticks or coalesced events may span most of the screen.
++                    // Fill only large gaps, never delay ordinary pointer motion.
++                    int steps = MIN(8, (int)ceil(MAX(fabs(nx-x),fabs(ny-y))*10));
++                    for (int i=1; i<steps; i++) {
++                        send_coredevice_hid_report(remote,screen,x+(nx-x)*i/steps,y+(ny-y)*i/steps,true,true,4000);
++                    }
++                    moves++;
++                }
++                if (op == 'U' && moves)
++                    os_log_info(OS_LOG_DEFAULT, "iMirror stream moves=%{public}u duration_ms=%{public}.1f",moves,(NSProcessInfo.processInfo.systemUptime-start)*1000);
++                x=nx; y=ny; held=op!='U';
++                send_coredevice_hid_report(remote,screen,x,y,held,held,0);
++            } else break;
++            imirror_complete_report();
++            alarm(0);
++            if (g_remote_error || g_failures || write(1,"+",1)!=1) break;
++        }
++    }
++    alarm(2);
++    if (held) send_coredevice_hid_report(remote,screen,x,y,false,false,0);
++    send_coredevice_hid_barrier(remote,0);
++}
++
+ int main(int argc, const char *argv[]) {
+     setbuf(stdout, NULL);
+     /* Bound the whole run: XPC replies and the descriptor semaphore have no deadline of their own. */
+@@ -1618,6 +1679,18 @@ int main(int argc, const char *argv[]) {
+                         bool locked = argc > 12 ? strtol(argv[12], NULL, 0) != 0 : false;
+                         bool up = argc > 13 ? strtol(argv[13], NULL, 0) != 0 : false;
+                         send_coredevice_hid_swipe_report(remote, service_id, x, y, touching, in_range, pending, locked, up, 250000);
++                    } else if (strcmp(kind, "imirror_stream") == 0 && argc == 7) {
++                        stream_input(remote, strtoull(argv[6],NULL,0));
++                    } else if (strcmp(kind, "imirror_home") == 0) {
++                        extern void imirror_home_report(int, void *);
++                        uint64_t service = strtoull(argv[6], NULL, 0);
++                        uint64_t down[2], up[2];
++                        imirror_home_report(1, down);
++                        imirror_home_report(0, up);
++                        note_result("home down", coredevice_send_universalhid_hid_report(remote, down, service));
++                        usleep(80000);
++                        note_result("home up", coredevice_send_universalhid_hid_report(remote, up, service));
++                        send_coredevice_hid_barrier(remote, 50000);
+                     } else if (strcmp(kind, "cd_uhid_tap") == 0) {
+                         uint64_t service_id = argc > 6 ? strtoull(argv[6], NULL, 0) : 0x101;
+                         double x = argc > 7 ? strtod(argv[7], NULL) : 0.5;
+diff --git a/Sources/mercury_glue.swift b/Sources/mercury_glue.swift
+index 908c98d..1e9e051 100644
+--- a/Sources/mercury_glue.swift
++++ b/Sources/mercury_glue.swift
+@@ -712,7 +712,10 @@ func storeString(_ base: UnsafeMutableRawPointer, offset: Int, _ value: inout St
+     }
+ }
+ 
++// One connection and one serial writer for the lifetime of the stream helper.
++private var streamService: (UnsafeMutableRawPointer, UnsafeRawPointer)?
+ func makeDDIUniversalHIDService(_ connection: UnsafeMutableRawPointer?) -> (UnsafeMutableRawPointer, UnsafeRawPointer) {
++    if let streamService { return streamService }
+     let serviceName = ProcessInfo.processInfo.environment["HIDCTL_MERCURY_SERVICE"] ?? "com.apple.coredevice.hid.universalhidservice"
+     let featureIdentifier = ProcessInfo.processInfo.environment["HIDCTL_FEATURE_ID"] ?? "com.apple.coredevice.feature.remote.universalhidservice"
+ 
+@@ -766,6 +769,7 @@ func makeDDIUniversalHIDService(_ connection: UnsafeMutableRawPointer?) -> (Unsa
+             dumpWitnessTable("coredevice hid ddi", ddiWitness)
+         }
+     }
++    if getenv("IMIRROR_STREAM") != nil { streamService = (ddiPointer, ddiWitness) }
+     return (ddiPointer, ddiWitness)
+ }
+ 
+diff --git a/Sources/universalhid_abi.S b/Sources/universalhid_abi.S
+index 2f29d32..ee41839 100644
+--- a/Sources/universalhid_abi.S
++++ b/Sources/universalhid_abi.S
+@@ -344,3 +344,14 @@ _uhid_fluid_set_y_abi:
+     bl _$s12UniversalHID31FluidTouchGestureReportProtocolPAAE1ySdvs
+     ldp x20, x30, [sp], #16
+     ret
++
++.text
++.globl _imirror_home_down
++.p2align 2
++_imirror_home_down:
++    stp x20, x30, [sp, #-16]!
++    mov x20, x0
++    mov x0, #0x40
++    bl _$s12UniversalHID14ConsumerReportV6update4withAA0C5UsageVSgAG_tF
++    ldp x20, x30, [sp], #16
++    ret
+diff --git a/Sources/universalhid_glue.swift b/Sources/universalhid_glue.swift
+index 055e57d..a33450c 100644
+--- a/Sources/universalhid_glue.swift
++++ b/Sources/universalhid_glue.swift
+@@ -823,3 +823,23 @@ public func uhidMakeDockSwipeHIDReport(
+     }
+     return Int32(MemoryLayout<UHIDHIDReport>.size)
+ }
++
++@_silgen_name("$s12UniversalHID14ConsumerReportV07initialD8BitCountSivgZ")
++func consumerBits() -> Int
++@_silgen_name("$s12UniversalHID14ConsumerReportV8reportIDAA0dF0VvgZ")
++func consumerID() -> UInt8
++@_silgen_name("imirror_home_down")
++func homeDown(_ report: UnsafeMutablePointer<UHIDHIDReport>)
++@_cdecl("imirror_home_report")
++public func homeReport(_ pressed: Int32, _ output: UnsafeMutableRawPointer) {
++    var report = uhidHIDReportInit(consumerBits(), consumerID())
++    if pressed != 0 { homeDown(&report) }
++    retainedHIDReports.append(report)
++    withUnsafeBytes(of: &report) { output.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
++}
++
++@_cdecl("imirror_complete_report")
++public func completeReport() {
++    // The synchronous send has consumed the borrowed report words.
++    retainedHIDReports.removeAll(keepingCapacity: true)
++}
+diff --git a/Sources/video_stream.m b/Sources/video_stream.m
+index ec1ce92..f405395 100644
+--- a/Sources/video_stream.m
++++ b/Sources/video_stream.m
+@@ -18,6 +18,8 @@
+ //             9 process watchdog expired (setup, framework call, or shutdown stalled).
+ 
+ #import <Foundation/Foundation.h>
++#import <IOSurface/IOSurface.h>
++#import <servers/bootstrap.h>
+ #import <CoreMedia/CoreMedia.h>
+ #import <CoreVideo/CoreVideo.h>
+ #import <objc/runtime.h>
+@@ -118,6 +120,42 @@ static void mediaFailure(NSString *reason){
+ static CIContext *gCI = nil;
+ static void emitJPEG(NSData *jpeg);   // fwd
+ 
++static mach_port_t imReceiver;
++static void imSendSurface(CVPixelBufferRef pixel) {
++    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixel);
++    mach_port_t right = surface ? IOSurfaceCreateMachPort(surface) : MACH_PORT_NULL;
++    if (!right) { mediaFailure(@"no shared decoder surface"); return; }
++    struct {
++        mach_msg_header_t header;
++        mach_msg_body_t body;
++        mach_msg_port_descriptor_t surface;
++        uint32_t matrix;
++    } msg = {0};
++    msg.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,0);
++    msg.header.msgh_id = 0x494d01;
++    msg.header.msgh_remote_port = imReceiver;
++    msg.body.msgh_descriptor_count = 1;
++    msg.surface.name = right;
++    msg.surface.type = MACH_MSG_PORT_DESCRIPTOR;
++    msg.surface.disposition = MACH_MSG_TYPE_COPY_SEND;
++    CFTypeRef matrix = CVBufferCopyAttachment(pixel,kCVImageBufferYCbCrMatrixKey,NULL);
++    if (matrix) {
++        if (CFEqual(matrix,kCVImageBufferYCbCrMatrix_ITU_R_709_2)) msg.matrix = 709;
++        if (CFEqual(matrix,kCVImageBufferYCbCrMatrix_ITU_R_601_4)) msg.matrix = 601;
++        CFRelease(matrix);
++    }
++    kern_return_t result = mach_msg(&msg.header,MACH_SEND_MSG|MACH_SEND_TIMEOUT,sizeof(msg),0,0,0,0);
++    mach_port_deallocate(mach_task_self(),right);
++    if (result && result != MACH_SEND_TIMED_OUT) { mediaFailure(@"surface channel closed"); return; }
++    pthread_mutex_lock(&gFrameLock);
++    if (result) gBackpressureDrops++;
++    else {
++        gReportedSaved = ++gSaved;
++        if (gMaxFrames > 0 && gSaved >= gMaxFrames) stopFramesLocked();
++    }
++    pthread_mutex_unlock(&gFrameLock);
++}
++
+ // Encode a decoded CVPixelBuffer to baseline JPEG and emit it.
+ static void emitPixelBuffer(CVImageBufferRef px){
+     if(!px) return;
+@@ -150,7 +188,8 @@ static void wakeWriterLocked(void){
+                 pthread_mutex_unlock(&gFrameLock);
+                 // Apply the fps cap before the expensive pixel-buffer JPEG encoding.
+                 if(gMinInterval<=0 || nowSec()-gLastSaveT>=gMinInterval){
+-                    if(sb) emitPixelBuffer(CMSampleBufferGetImageBuffer(sb));
++                    if(sb && imReceiver) imSendSurface(CMSampleBufferGetImageBuffer(sb));
++                    else if(sb) emitPixelBuffer(CMSampleBufferGetImageBuffer(sb));
+                     else emitJPEG(jpeg);
+                 }
+                 if(sb) CFRelease(sb); // ownership transferred out of the pending slot
+@@ -341,6 +380,9 @@ int main(int argc,char**argv){
+     double runSeconds = 10.0;
+     for(int i=5;i<argc;i++){
+         if(!strcmp(argv[i],"--dir") && i+1<argc) gOutDir=[NSString stringWithUTF8String:argv[++i]];
++        else if(!strcmp(argv[i],"--imirror-port") && i+1<argc) {
++            if(bootstrap_look_up(bootstrap_port,argv[++i],&imReceiver)) DIE(2,"missing surface receiver");
++        }
+         else if(!strcmp(argv[i],"--stdout")) gStdout=YES;
+         else if(!strcmp(argv[i],"--count") && i+1<argc) gMaxFrames=atoi(argv[++i]);
+         else if(!strcmp(argv[i],"--fps") && i+1<argc){ double f=atof(argv[++i]); if(f>0) gMinInterval=1.0/f; }
+@@ -348,7 +390,7 @@ int main(int argc,char**argv){
+         else if(!strcmp(argv[i],"--daemon")) gDaemon=YES;
+         else { usage(); return 2; }
+     }
+-    if(!gOutDir && !gStdout){ LOGE("nothing to do: pass --dir or --stdout"); return 2; }
++    if(!imReceiver && !gOutDir && !gStdout){ LOGE("nothing to do: pass --dir or --stdout"); return 2; }
+     if(!isfinite(runSeconds) || runSeconds<=0 || runSeconds>(double)INT64_MAX/NSEC_PER_SEC-60 || gMaxFrames<0)
+         DIE(2,"--seconds must be finite and positive; --count must be nonnegative");
+     if(gOutDir){
+@@ -444,7 +486,7 @@ int main(int argc,char**argv){
+ 
+     xpc_object_t socks=xpc_dictionary_create_empty();
+     xpc_dictionary_set_fd(socks,"avcKeySharedSocket",rtp);
+-    gCI=[CIContext contextWithOptions:nil]; // eager, single-threaded, before any stream callback
++    if(!imReceiver) gCI=[CIContext contextWithOptions:nil]; // eager, single-threaded, before any stream callback
+     gDelegateQueue=dispatch_queue_create("ipb.video.delegate",DISPATCH_QUEUE_SERIAL);
+     gWriterQueue=dispatch_queue_create("ipb.video.writer",DISPATCH_QUEUE_SERIAL);
+     gWriterGroup=dispatch_group_create();
+diff --git a/bin/ipb b/bin/ipb
+index 15f1e51..2601ef9 100755
+--- a/bin/ipb
++++ b/bin/ipb
+@@ -27,7 +27,7 @@ DIGITIZER_FEATURE="com.apple.coredevice.feature.remote.hid.digitizer"
+ SCROLL_FEATURE="com.apple.coredevice.feature.remote.hid.scroll"
+ VENDOR_FEATURE="com.apple.coredevice.feature.remote.hid.vendordefined"
+ 
+-quiet_env=(HIDCTL_QUIET=1 HIDCTL_WAIT_MS="${HIDCTL_WAIT_MS:-700}")
++quiet_env=(HIDCTL_QUIET=1 HIDCTL_WAIT_MS="${HIDCTL_WAIT_MS:-20}")
+ 
+ usage() {
+   cat <<'EOF'
+@@ -885,9 +885,13 @@ case "$cmd" in
+     service_id="$(resolve_uhid_service_id)"
+     run_uhid cd_uhid_scroll "$service_id" "$1" "$2" "$3" "$4" "${5:-0.35}"
+     ;;
++  imirror-stream)
++    [[ $# == 1 && "$1" =~ '^0x[0-9a-fA-F]+$' ]] || exit 2
++    exec env IMIRROR_STREAM=1 HIDCTL_MERCURY_SERVICE=com.apple.coredevice.hid.universal HIDCTL_QUIET=1 "$BIN" "$DEVICE" "$ACTION" "$UHID_FEATURE" 0 imirror_stream "$1"
++    ;;
+   home)
+     [[ $# -eq 0 ]] || { usage; exit 2; }
+-    run_button cd_home_button
++    run_uhid imirror_home "$(resolve_service_id buttons)"
+     ;;
+   power|lock|wake)
+     # Consumer page 0x0c, usage 0x30 (kHIDUsage_Csmr_Power), held. This is the
