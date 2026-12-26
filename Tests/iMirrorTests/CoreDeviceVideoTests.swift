@@ -2,6 +2,35 @@ import XCTest
 @testable import iMirror
 
 final class CoreDeviceVideoTests: XCTestCase {
+    func testStoppingVideoTerminatesHelperAndIgnoresLateSelection() {
+        let started = expectation(description: "stream started")
+        let stopped = expectation(description: "helper terminated")
+        let capture = USBVideoCapture(coreVideo: true)
+        capture.makeStream = { id, _ in
+            XCTAssertEqual(id, "initial")
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            task.arguments = ["5"]
+            task.terminationHandler = { _ in stopped.fulfill() }
+            return task
+        }
+        var first = true
+        capture.readFrame = { channel, pid in
+            if first {
+                first = false
+                started.fulfill()
+            }
+            return channel.next(from: pid)
+        }
+        capture.start()
+        capture.selectStream("initial")
+        wait(for: [started], timeout: 2)
+        capture.stop()
+        capture.selectStream("late")
+        wait(for: [stopped], timeout: 2)
+        XCTAssertFalse(capture.hasFrame)
+    }
+
     func testIdleScreenKeepsStream() throws {
         let idle = expectation(description: "same stream after six seconds of silence")
         let capture = USBVideoCapture(coreVideo: true)
