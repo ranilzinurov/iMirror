@@ -2,17 +2,19 @@ import AVFoundation
 import CoreImage
 import CoreMediaIO
 import Foundation
+import iMirrorCore
 
 enum USBVideoUpdate: Equatable {
-    case frame(CGSize)
+    case frame(CGSize, device: String = "")
     case unavailable(String)
+    case paused(String)
 }
 
-/// The phone's USB video stream. Frames stay as pixel buffers; the preview
-/// layer displays the capture session directly, and PNG conversion is on demand.
+/// The phone’s USB video stream. Preview and PNG export use the same sRGB conversion.
 final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
-    var onFrame: ((CGSize) -> Void)?
+    var onFrame: ((CGSize, String) -> Void)?
+    var onPause: ((String) -> Void)?
     var onUnavailable: ((String) -> Void)?
     /// Every delivered frame, on the capture queue. Consumers must only retain it.
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
@@ -26,15 +28,42 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     private var requested = false // main thread
     private var running = false // capture queue
     private var startedAt: TimeInterval = 0
-    private var announcedUnavailable = false
+    private var announcedUnavailable: USBVideoUpdate?
     private var notifiedSize: CGSize?
     private var lastNotification: TimeInterval = 0
     private var lastStats: TimeInterval = 0
+    private var lastReceived: TimeInterval = 0
+    private var largestGap: TimeInterval = 0
+    private var statsFrames = 0
     private var captureStartedAt: TimeInterval = 0
+
+    // Accessed on the capture queue only. Retain the colour-managed CPU
+    // preview as an escape hatch for unsupported devices and GPU failures.
+    private(set) var needsCGPreview = UserDefaults.standard.bool(forKey: "imirror.disableMetal")
+    func useCGPreview() {
+        queue.async { [weak self] in self?.needsCGPreview = true }
+    }
 
     private var wdaFallback: Bool
 
-    init(wdaFallback: Bool = true) {
+    let feed = MetalFeed()
+    let coreVideo: Bool
+    private var stream: Process?
+    private var streamID: String?
+    private var inputAwaitingFrame: TimeInterval?
+    // A static screen can be quiet for a full minute between clock updates.
+    private static let idleLimit: TimeInterval = 90
+
+    func expectFrameAfterInput() {
+        guard coreVideo else { return }
+        queue.async { [self] in
+            guard lastReceived > 0, inputAwaitingFrame == nil else { return }
+            inputAwaitingFrame = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    init(wdaFallback: Bool = true, coreVideo: Bool = false) {
+        self.coreVideo = coreVideo
         self.wdaFallback = wdaFallback
         super.init()
     }
@@ -44,11 +73,21 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     }
 
     var hasFrame: Bool { frames.hasFrame }
+    var currentPixel: CVPixelBuffer? { frames.current }
+    var nativeSize: CGSize? {
+        get { frames.nativeSize }
+        set { frames.nativeSize = newValue }
+    }
+    var quarter: Int {
+        get { frames.turn }
+        set { frames.turn = newValue }
+    }
     func screenshot() -> CGImage? { frames.screenshot() }
 
     func start() {
         guard !requested else { return }
         requested = true
+        if coreVideo { return }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             beginDiscovery()
@@ -102,7 +141,7 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                              ProcessInfo.processInfo.systemUptime - self.captureStartedAt > 8) {
                     // Keep the WDA fallback usable instead of repeatedly cycling
                     // USB (which re-enumerates the device and disrupts control).
-                    self.notifyUnavailable(self.wdaFallback ? "USB video paused. Using WDA video while waiting." : "USB video paused. Unlock the iPhone to resume.")
+                    self.notifyUnavailable(self.wdaFallback ? "USB video paused. Using WDA video while waiting." : "USB video paused. Unlock the iPhone to resume.", paused: true)
                 }
                 return
             }
@@ -114,6 +153,11 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
             }
             do {
                 let input = try AVCaptureDeviceInput(device: device)
+                // Decline separate audio streams before the session connects its ports.
+                // iOS still owns playback routing. Never disable a combined muxed port.
+                for port in input.ports where port.mediaType == .audio {
+                    port.isEnabled = false
+                }
                 let output = AVCaptureVideoDataOutput()
                 output.alwaysDiscardsLateVideoFrames = true
                 output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
@@ -135,22 +179,24 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
                 self.frames.reset()
                 self.running = true
                 self.captureStartedAt = ProcessInfo.processInfo.systemUptime
-                self.announcedUnavailable = false
+                self.announcedUnavailable = nil
                 self.session.startRunning()
-                NSLog("iMirror: USB video capture started")
+                let ports = input.ports.map { "\($0.mediaType.rawValue)=\($0.isEnabled)" }
+                NSLog("iMirror: USB video capture started; ports %@", ports.joined(separator: ", "))
             } catch {
                 self.notifyUnavailable("USB video failed: \(error.localizedDescription)")
             }
         }
     }
 
-    private func notifyUnavailable(_ reason: String) {
-        guard !announcedUnavailable else { return }
-        announcedUnavailable = true
+    private func notifyUnavailable(_ reason: String, paused: Bool = false) {
+        let update: USBVideoUpdate = paused ? .paused(reason) : .unavailable(reason)
+        guard announcedUnavailable != update else { return }
+        announcedUnavailable = update
         frames.clearImage()
         // Both callbacks originate on this queue and share one UI delivery slot.
         // A main-queue trampoline here could reorder a later resumed frame.
-        onUnavailable?(reason)
+        (paused ? onPause : onUnavailable)?(reason)
     }
 
     private func detach() {
@@ -165,30 +211,132 @@ final class USBVideoCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         frames.reset()
     }
 
+    // The wired probe owns device selection and keeps the USB tunnel alive.
+    func selectStream(_ id: String?) {
+        guard coreVideo, requested else { return }
+        queue.async { [self] in
+            guard id != streamID else { return }
+            closeStream()
+            guard let id else {
+                notifyUnavailable("Ожидание iPhone по USB")
+                return
+            }
+            startStream(id)
+        }
+    }
+
+    var makeStream: (String, String) -> Process? = { id, port in
+        guard let path = CoreDeviceControl.executable else { return nil }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: path)
+        task.arguments = ["-s", id, "stream", "--imirror-port", port, "--seconds", "86400"]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        return task
+    }
+    var readFrame: (CoreDeviceVideo, pid_t) -> CVPixelBuffer? = { $0.next(from: $1) }
+    var panelSize: CGSize? { frames.panelSize }
+
+    // Capture queue only. Each attempt owns a separate port and process.
+    private func startStream(_ id: String) {
+        guard let channel = CoreDeviceVideo(), let task = makeStream(id, channel.name) else {
+            notifyUnavailable("Не удалось открыть канал видеокадров")
+            return
+        }
+        do { try task.run() } catch {
+            notifyUnavailable("Не удалось запустить CoreDevice Video")
+            return
+        }
+        stream = task
+        streamID = id
+        let started = ProcessInfo.processInfo.systemUptime
+        DispatchQueue.global(qos: .userInteractive).async { [self] in
+            while task.isRunning {
+                let active = autoreleasepool { () -> Bool in
+                    let pixel = readFrame(channel, task.processIdentifier)
+                    return queue.sync {
+                        guard stream === task else { return false }
+                        if let pixel {
+                            receive(pixel, identity: id)
+                            return true
+                        }
+                        // A live helper can keep returning receive timeouts during a call.
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let expired: Bool
+                        if lastReceived == 0 {
+                            expired = now - started >= CaptureLiveness.recoveryGrace
+                        } else if let inputAwaitingFrame {
+                            expired = now - inputAwaitingFrame >= CaptureLiveness.stallThreshold
+                        } else {
+                            expired = now - lastReceived >= Self.idleLimit
+                        }
+                        guard expired else { return true }
+                        mirrorLog.notice("CoreDevice: no frames, restarting video")
+                        closeStream(retrying: true)
+                        notifyUnavailable("Жду новые кадры с iPhone…", paused: true)
+                        startStream(id)
+                        return false
+                    }
+                }
+                if !active { return }
+            }
+            queue.async { [self] in
+                guard stream === task else { return }
+                closeStream()
+                notifyUnavailable("CoreDevice Video прерван. Повторяю подключение. Для возврата отключи его в настройках.")
+            }
+        }
+    }
+
+    private func closeStream(retrying: Bool = false) {
+        if let stream, stream.isRunning { stream.terminate() }
+        stream = nil
+        streamID = nil
+        lastStats = 0
+        inputAwaitingFrame = nil
+        lastReceived = 0
+        notifiedSize = nil
+        if !retrying { frames.reset() }
+    }
+
     func stop() {
         requested = false
         timer?.invalidate()
         timer = nil
         discovery = nil
-        queue.async { [self] in detach() }
+        queue.async { [self] in if coreVideo { closeStream() } else { detach() } }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard running, let image = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        receive(image, identity: input?.device.uniqueID ?? "")
+    }
+
+    private func receive(_ image: CVPixelBuffer, identity: String) {
         let now = ProcessInfo.processInfo.systemUptime
         frames.receive(image, at: now)
         onPixelBuffer?(image)
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
-        if size != notifiedSize || now - lastNotification >= 0.1 || announcedUnavailable {
+        if size != notifiedSize || now - lastNotification >= 0.1 || announcedUnavailable != nil {
             notifiedSize = size
             lastNotification = now
-            announcedUnavailable = false
-            onFrame?(size)
+            announcedUnavailable = nil
+            onFrame?(size, identity)
         }
-        if now - lastStats >= 10 {
+        if lastReceived > 0 { largestGap = max(largestGap, now - lastReceived) }
+        inputAwaitingFrame = nil
+        lastReceived = now
+        statsFrames += 1
+        if now - lastStats >= 5 {
+            if lastStats > 0 {
+                let fps = Double(statsFrames) / (now - lastStats)
+                let gap = Int(largestGap * 1000)
+                mirrorLog.notice("USB received: \(fps, privacy: .public) fps, longest gap \(gap, privacy: .public) ms")
+            }
             lastStats = now
-            NSLog("iMirror: USB video \(frames.statistics)")
+            statsFrames = 0
+            largestGap = 0
         }
     }
 }
@@ -198,6 +346,19 @@ final class USBVideoFrames {
     private let lock = NSLock()
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var image: CVPixelBuffer?
+    private var native: CGSize?
+    var nativeSize: CGSize? {
+        get { lock.withLock { native } }
+        set { lock.withLock { native = newValue } }
+    }
+    private var rotation = 0
+    private var size: CGSize?
+    var panelSize: CGSize? { lock.withLock { size } }
+    var current: CVPixelBuffer? { lock.withLock { image } }
+    var turn: Int {
+        get { lock.withLock { rotation } }
+        set { lock.withLock { rotation = newValue } }
+    }
     private var firstAt: TimeInterval?
     private var lastAt: TimeInterval?
     private var count = 0
@@ -216,6 +377,7 @@ final class USBVideoFrames {
     func receive(_ image: CVPixelBuffer, at now: TimeInterval) {
         lock.lock(); defer { lock.unlock() }
         self.image = image
+        size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         if firstAt == nil { firstAt = now }
         lastAt = now
         count += 1
@@ -223,12 +385,12 @@ final class USBVideoFrames {
     func clearImage() { lock.lock(); image = nil; lock.unlock() }
     func reset() {
         lock.lock(); defer { lock.unlock() }
-        image = nil; firstAt = nil; lastAt = nil; count = 0
+        image = nil; size = nil; native = nil; firstAt = nil; lastAt = nil; count = 0
     }
     func screenshot() -> CGImage? {
         lock.lock(); let buffer = image; lock.unlock()
         guard let buffer else { return nil }
-        let ci = CIImage(cvPixelBuffer: buffer)
-        return context.createCGImage(ci, from: ci.extent)
+        let ci = MetalPreview.oriented(buffer, quarter: turn, nativeSize: nativeSize)
+        return context.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
     }
 }

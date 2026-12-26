@@ -1327,7 +1327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
         previewView.setCaptureSession(capture.session)
         let deliverUSB = videoCallbacks.deliveringLatest { [weak self] (update: USBVideoUpdate) in
             guard let self else { return }
-            guard case .frame(let size) = update else {
+            guard case .frame(let size, _) = update else {
                 guard case .unavailable(let reason) = update else { return }
                 self.previewView.clearFrame()
                 self.embedFrames.clear()
@@ -1370,7 +1370,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NST
                 }
             }
         }
-        capture.onFrame = { deliverUSB(.frame($0)) }
+        capture.onFrame = { deliverUSB(.frame($0, device: $1)) }
+        capture.onPause = { deliverUSB(.unavailable($0)) }
         capture.onPixelBuffer = { [embedFrames] in embedFrames.submit(pixelBuffer: $0) }
         capture.onUnavailable = { deliverUSB(.unavailable($0)) }
         capture.start()
