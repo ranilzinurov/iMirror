@@ -42,6 +42,21 @@ final class PhotoMatchTests: XCTestCase {
 }
 
 extension PhotoMatchTests {
+    func testQuickScrollAndLift() {
+        XCTAssertEqual(PhonePhotos.motion(right: false, dx: 1, dy: -9, elapsed: 0.05), .scroll)
+        XCTAssertEqual(PhonePhotos.motion(right: false, dx: 1, dy: -9, elapsed: 0.16), .export)
+        XCTAssertEqual(PhonePhotos.motion(right: false, dx: 9, dy: 2, elapsed: 0.05), .export)
+        XCTAssertEqual(PhonePhotos.motion(right: false, dx: 0, dy: 1, elapsed: 0), .wait)
+    }
+
+    func testRightDragHasNoDelayOrScrollDirection() {
+        for (x,y) in [(0.0,1.0), (0,-10), (1,0), (-1,1)] {
+            XCTAssertEqual(PhonePhotos.motion(right: true, dx: x, dy: y, elapsed: 0), .export)
+        }
+        XCTAssertEqual(PhonePhotos.motion(right: true, dx: 0, dy: 0, elapsed: 1), .wait)
+        XCTAssertEqual(PhonePhotos.motion(right: true, dx: 0, dy: 1, elapsed: 1), .export)
+    }
+
     func testGridHandlesMissingDCIMEntryAndSimilarScreenshots() throws {
         let ctx = try XCTUnwrap(CGContext(data: nil, width: 192, height: 390, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
