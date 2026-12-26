@@ -32,7 +32,22 @@ Features:
   capture rates, not a guarantee for every device or workload. See the
   [measurement summary](docs/performance/usb-capture-2026-11-06.json).
   The preview follows screen-size and orientation changes and copies PNG screenshots to the clipboard.
-- **Experimental CoreDevice video.** In Direct USB, select **Видео через CoreDevice (эксперимент)** to stream the screen over the developer tunnel.
+- **Recording on the iPhone during mirroring.** In Direct USB, leave
+  **Видео через CoreDevice (эксперимент)** unchecked. AVFoundation supplies
+  the screen while CoreDevice still handles input. On the tested iPhone,
+  iOS reported an active, unmuted T3 Code recording session in this mode.
+  USB capture may redirect playback to the Mac. Switching sources restarts
+  video and disarms Control. Start a new recording after switching.
+  The selection persists across launches.
+  **Controls → Пауза для голосового сообщения** (⇧⌘M) stops both capture
+  and control if needed. Press ⇧⌘M again to reconnect, then enable Control
+  if needed. The pause lasts until resumed or the app exits.
+- **Experimental CoreDevice video.** Checking the box requests only the
+  screen over the wired developer tunnel. Even without an audio stream,
+  iOS can silence microphone input during remote display (observed with
+  `OnenessIsActive` and `IsRecordingMutedForRemoteDevice` in the iPhone log).
+  The phone picker skips AVFoundation capture discovery in this mode
+  and uses go-ios and incoming frames to detect the phone.
   This mode uses the pinned ipb-video helper and private Apple frameworks.
   macOS may ask to allow incoming packets for ipb-video.
   The ipb-surface1 bridge sends a Mach right for each decoded IOSurface.

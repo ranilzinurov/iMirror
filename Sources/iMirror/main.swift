@@ -850,6 +850,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         stopAndroid: { [weak self] in self?.stopAndroid() })
     private let iPhoneProbe = IPhoneCapturePresence()
     private var iPhoneSuspended = false
+    private var voicePause = false
     private var iPhonePresent = false
     private var iPhoneLatch = IPhonePresenceLatch(startedAt: ProcessInfo.processInfo.systemUptime)
     private var presenceTicks = 0
@@ -1044,6 +1045,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         mainMenu.addItem(ctrlItem)
         let ctrlMenu = NSMenu(title: "Controls")
         ctrlItem.submenu = ctrlMenu
+        let pause = ctrlMenu.addItem(withTitle: "Пауза для голосового сообщения", action: #selector(toggleVoicePause), keyEquivalent: "m")
+        pause.keyEquivalentModifierMask = [.command, .shift]
+        pause.target = self
         let shot = ctrlMenu.addItem(withTitle: "Скопировать снимок экрана", action: #selector(takeScreenshot), keyEquivalent: "s")
         shot.target = self
         let photos = ctrlMenu.addItem(withTitle: "Обновить медиатеку iPhone", action: #selector(openPhonePhotos), keyEquivalent: "p")
@@ -2499,6 +2503,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleVoicePause) {
+            menuItem.title = voicePause ? "Возобновить трансляцию iPhone" : "Пауза для голосового сообщения"
+            return !targets.isAndroidActive && (voicePause || controlMode == .wired)
+        }
         if menuItem.action == #selector(clearPhotoCache) { return previewView.phonePhotos.canClearCache }
         if menuItem.action == #selector(openPhonePhotos) { return !targets.isAndroidActive && usbCapture?.hasFrame == true }
         if menuItem === bluetoothItem || menuItem === keyboardItem {
@@ -3077,7 +3085,7 @@ extension AppDelegate {
         // Explicit absence: an iPhone screen capture device went away.
         notificationObservers.append(NotificationCenter.default.addObserver(
             forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self, let device = note.object as? AVCaptureDevice,
+            guard let self, !self.skipCaptureDiscovery, let device = note.object as? AVCaptureDevice,
                   device.deviceType == .external, device.hasMediaType(.muxed) else { return }
             self.iPhoneLatch.observeAbsence()
             self.applyIPhonePresence()
@@ -3089,14 +3097,24 @@ extension AppDelegate {
         presenceTick()
     }
 
+    // CoreDevice must not opt into CMIO just to populate the phone picker.
+    // Keep polling go-ios for explicit disconnects even when video is paused.
+    private var skipCaptureDiscovery: Bool { useCoreVideo || voicePause }
+
     private func presenceTick() {
         presenceTicks += 1
         let mjpegMirroring = mirroring && usbCapture?.hasFrame != true
-        let camera = iPhoneProbe.check()
+        let camera: (sawIPhone: Bool, authoritative: Bool)
+        if skipCaptureDiscovery {
+            iPhoneProbe.releaseDiscovery()
+            camera = (usbCapture?.hasFrame == true, false)
+        } else {
+            camera = iPhoneProbe.check()
+        }
         iPhoneLatch.observe(evidence: camera.sawIPhone || mjpegMirroring || health == .connected,
                             authoritative: camera.authoritative)
         iPhoneLatch.fallBackIfDue(now: ProcessInfo.processInfo.systemUptime)
-        if iPhoneSuspended { sampleGoIOSPresence(atLaunch: false) }
+        if iPhoneSuspended || skipCaptureDiscovery { sampleGoIOSPresence(atLaunch: false) }
         applyIPhonePresence()
         if !androidPollingArmed {
             androidPollingArmed = true
@@ -3120,7 +3138,7 @@ extension AppDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.presenceDiscoveryPending = false
-                guard atLaunch || self.iPhoneSuspended else { return }
+                guard atLaunch || self.iPhoneSuspended || self.skipCaptureDiscovery else { return }
                 self.iPhoneLatch.observe(goIOS: presence)
                 self.applyIPhonePresence()
             }
@@ -3136,6 +3154,25 @@ extension AppDelegate {
     }
 
     // MARK: Coordinator actions
+
+    @objc private func toggleVoicePause() {
+        guard !targets.isAndroidActive, voicePause || controlMode == .wired else { return }
+        voicePause.toggle()
+        if voicePause {
+            suspendIPhone()
+            iPhoneProbe.releaseDiscovery()
+            showVoicePause()
+        } else {
+            resumeIPhone()
+        }
+    }
+
+    private func showVoicePause() {
+        emptyStateTitle.stringValue = "Трансляция на паузе"
+        emptyStateHint.stringValue = "Запиши голосовое на iPhone. Нажми ⇧⌘M, чтобы вернуть экран."
+        setEmptyState(hidden: false)
+        setStatus("Трансляция на паузе · ⇧⌘M для продолжения")
+    }
 
     /// stopIPhone: the unplug teardown plus every iPhone timer and recovery path, so nothing can
     /// restart an iPhone source while Android is shown.
@@ -3179,6 +3216,7 @@ extension AppDelegate {
 
     /// startIPhone: the normal iPhone start for the selected control mode.
     private func resumeIPhone() {
+        if voicePause { showVoicePause(); return }
         iPhoneSuspended = false
         emptyStateTitle.stringValue = "No iPhone connected"
         emptyStateHint.stringValue = "Plug in via USB, unlock, and tap “Trust.”"

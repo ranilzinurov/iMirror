@@ -108,6 +108,8 @@ final class IPhoneCapturePresence {
         discovery = nil
     }
 
+    func releaseDiscovery() { discovery = nil }
+
     /// `sawIPhone` is false without camera permission (the device list is not visible then).
     /// `authoritative` is true only when a false result means something: camera authorized and the
     /// discovery session created on an earlier call (CMIO publishes devices asynchronously).
